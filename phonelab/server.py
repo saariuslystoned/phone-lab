@@ -7,9 +7,11 @@ import errno
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -147,22 +149,49 @@ def compose(panels: list[tuple[Display, Frame | None]], device: dict, now: float
     return canvas, manifest
 
 
+_CLAIM_LIMIT = 10000
+
+
+def _claim_file(directory: Path, stem: str, suffix: str) -> Path:
+    """Create a new file exclusively. Same-stamp callers get `stem`, then `stem-1`, ..."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for n in range(_CLAIM_LIMIT):
+        name = f"{stem}{suffix}" if n == 0 else f"{stem}-{n}{suffix}"
+        path = directory / name
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return path
+    raise OSError(f"could not allocate {stem}{suffix}")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def freeze(manager: CaptureManager, device: dict, runs_dir: Path,
            panels_included: str = "all") -> dict:
     """Compose the current frames and write `<runs_dir>/<YYYYMMDD>/freeze-<HHMMSS>.png` plus `.json`."""
     now = time.time()
     image, manifest = compose(manager.frames(), device, now, manager.sessions_now(now), panels_included=panels_included)
     day_dir = Path(runs_dir) / dt.datetime.fromtimestamp(now).strftime("%Y%m%d")
-    day_dir.mkdir(parents=True, exist_ok=True)
     prefix = "freeze-agent-" if panels_included == "agent" else "freeze-"
     stem = prefix + dt.datetime.fromtimestamp(now).strftime("%H%M%S")
-    candidate, n = stem, 1
-    while (day_dir / f"{candidate}.png").exists() or (day_dir / f"{candidate}.json").exists():
-        candidate, n = f"{stem}-{n}", n + 1
-    png_path, json_path = day_dir / f"{candidate}.png", day_dir / f"{candidate}.json"
+    png_path = _claim_file(day_dir, stem, ".png")
     image.save(png_path, format="PNG")
     manifest["image"] = png_path.name
-    json_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    json_path = png_path.with_suffix(".json")
+    _atomic_write_text(json_path, json.dumps(manifest, indent=2) + "\n")
     return {
         "image": str(png_path),
         "manifest": str(json_path),
@@ -364,8 +393,7 @@ class ViewerHandler(ResponseMixin, BaseHTTPRequestHandler):
 
             stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
             marks_dir = self.server.runs_dir / "marks"
-            marks_dir.mkdir(parents=True, exist_ok=True)
-            out_png = marks_dir / f"marks-{logical_id}-{stamp}.png"
+            out_png = _claim_file(marks_dir, f"marks-{logical_id}-{stamp}", ".png")
             out_png.write_bytes(overlay)
 
             result = {
@@ -387,7 +415,7 @@ class ViewerHandler(ResponseMixin, BaseHTTPRequestHandler):
                 },
             }
             out_json = out_png.with_suffix(".json")
-            out_json.write_text(json.dumps(result, indent=2))
+            _atomic_write_text(out_json, json.dumps(result, indent=2) + "\n")
             result["json"] = str(out_json)
             self._json(result, 200)
         elif path.startswith("/frame/") and path.endswith(".jpg"):
@@ -594,7 +622,7 @@ class ViewerHandler(ResponseMixin, BaseHTTPRequestHandler):
                     break
 
             now = time.time()
-            session.last_action = {
+            self.server.manager.registry.record_last_action(sid, {
                 "kind": "tap ref",
                 "at": now,
                 "result": result,
@@ -605,9 +633,7 @@ class ViewerHandler(ResponseMixin, BaseHTTPRequestHandler):
                     "frame_age_ms": frame_age_ms,
                     "stale_retries": stale_retries,
                 },
-            }
-            session.updated_at = now
-            self.server.manager.registry.write(session)
+            }, now)
 
             if result != "ok":
                 self._json({"ok": False, "reason": result}, 502)

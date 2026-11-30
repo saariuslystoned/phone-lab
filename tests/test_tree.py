@@ -1,8 +1,10 @@
 """Unit tests for TreeDumper and the treedump protocol against a fake adb script."""
 from __future__ import annotations
 
+import io
 import json
 import os
+import queue
 import stat
 import tempfile
 import unittest
@@ -120,6 +122,47 @@ for line in sys.stdin:
     else:
         print(json.dumps({"ok": False, "error": f"unknown command: {line}"}), flush=True)
 """
+
+
+class _QuietAdb:
+    def redact(self, text: str) -> str:
+        return text
+
+    def shell(self, *args, **kwargs):
+        raise AssertionError(f"unexpected shell call: {args}")
+
+
+class _LiveProc:
+    def __init__(self) -> None:
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO()
+        self.stderr = None
+        self.returncode = None
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = -9 if self.killed else 0
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+class DesyncedReplyTests(unittest.TestCase):
+    def test_timeout_does_not_deliver_the_late_reply_to_the_next_command(self):
+        dumper = TreeDumper(_QuietAdb(), Path("unused.jar"), timeout=0.05)
+        dumper.proc = _LiveProc()
+        dumper._queue = queue.Queue()
+        with self.assertRaises(TreeError):
+            dumper.act(1, 0, "click")
+        dumper._queue.put('{"ok": true, "performed": true, "stale": true}\n')
+        with self.assertRaises(TreeError):
+            dumper.act(1, 2, "click")
 
 
 class ParseReplyTests(unittest.TestCase):
