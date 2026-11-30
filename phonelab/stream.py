@@ -220,9 +220,13 @@ class H264StreamSource(FrameSource):
                 return
         self.out_w, self.out_h = self._compute_dimensions()
         self._start_processes()
+        if self._halt.is_set():
+            return
         self._started = True
 
     def _start_processes(self) -> None:
+        if self._halt.is_set():
+            return
         rec_argv = self._build_recorder_argv()
         dec_argv = self._build_decoder_argv()
 
@@ -237,6 +241,10 @@ class H264StreamSource(FrameSource):
         except FileNotFoundError as exc:
             raise CaptureError(self.adb.redact(f"could not start recorder: {exc}"))
 
+        if self._halt.is_set():
+            self._cleanup_processes()
+            return
+
         self._recorder_ever_spawned = True
         self._recorder_spawned_at = time.time()
         self.device_pid = None
@@ -250,6 +258,10 @@ class H264StreamSource(FrameSource):
             self._next_restart_time = time.time() + 1.0
             self._started = False
             raise CaptureError("ffmpeg not found on PATH; --stream-human needs it")
+
+        if self._halt.is_set():
+            self._cleanup_processes()
+            return
 
         if self._started_at is None:
             self._started_at = time.time()
@@ -324,6 +336,9 @@ class H264StreamSource(FrameSource):
         if self._halt.is_set():
             return
         self._cleanup_processes(from_restart=True)
+        # stop() can set the halt flag while cleanup is still running.
+        if self._halt.is_set():
+            return
         self.device_pid = None
         self._start_processes()
 

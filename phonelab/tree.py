@@ -241,16 +241,45 @@ class TreeDumper:
             self.last_error = err
             raise TreeError(err) from None
 
+    def _abandon_process(self) -> None:
+        """Drop the process after a desync. A late line must not answer the next command."""
+        proc = self.proc
+        self.proc = None
+        self._queue = queue.Queue()
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                self.adb.shell("pkill", "-f", "lab.phone.treedump", timeout=self.timeout)
+            except Exception:
+                pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
     def _read_reply(self, timeout: float) -> dict:
         lines_skipped = 0
         while True:
             try:
                 line = self._queue.get(timeout=timeout)
             except queue.Empty:
+                self._abandon_process()
                 err = self.adb.redact(f"timed out after {timeout}s waiting for reply")
                 self.last_error = err
                 raise TreeError(err) from None
             if line is None or line == "":
+                self._abandon_process()
                 err = self.adb.redact("unexpected EOF from treedump process")
                 self.last_error = err
                 raise TreeError(err)
@@ -264,6 +293,7 @@ class TreeDumper:
                 lines_skipped += 1
                 self._log(f"treedump noise line ({lines_skipped}/20): {line}")
                 if lines_skipped >= 20:
+                    self._abandon_process()
                     err = self.adb.redact(f"too many non-JSON lines ({lines_skipped}): {line[:100]}")
                     self.last_error = err
                     raise TreeError(err)

@@ -15,10 +15,10 @@ from PIL import Image
 from phonelab.cua import CuaError
 from phonelab.displays import Display
 from phonelab.refs import assign_refs
-from phonelab.replay import AdbBackend, RunWriter, Runner, _make_skipped_step, capture_all, record, replay, to_tree_doc
+from phonelab.replay import AdbBackend, RunWriter, Runner, _make_skipped_step, capture_all, make_run_id, record, replay, to_tree_doc
 from phonelab.sessions import Registry
 from phonelab.trace import list_runs, load_run, load_step
-from phonelab.trails import Step, Trail, load_trail, save_trail
+from phonelab.trails import Step, Trail, TrailError, load_trail, save_trail
 
 FIXTURE_TRAIL_PATH = Path(__file__).parent / "fixtures" / "trail_fixture_five.json"
 FIXTURE_TREE_PATH = Path(__file__).parent / "fixtures" / "tree_cua_fixture.json"
@@ -628,6 +628,48 @@ class ReplayUnitTests(unittest.TestCase):
             self.assertIn(("wm", "size", "reset", "-d", "98"), backend.shell_calls)
             self.assertIn(("wm", "density", "reset", "-d", "98"), backend.shell_calls)
             self.assertEqual(len(runner.resized_displays), 0)
+
+    def test_close_session_stop_failure_is_not_recorded_as_stopped(self):
+        backend = FakeBackend()
+
+        def stop(sid):
+            backend.driver.calls.append(("stop", sid))
+            raise CuaError("error", "stop timed out")
+
+        backend.driver.stop = stop
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp) / "runs"
+            registry = Registry(runs_dir, "pixel-10-pro-fold")
+            runner = Runner(backend, registry, runs_dir)
+            runner.open_session(["ai.cua.fixture.notes"], "stop-fails")
+            runner.close_session()
+            rec = registry.load_all()[0]
+            self.assertEqual(rec.state, "lost")
+            self.assertNotEqual(rec.state, "stopped")
+            self.assertEqual(rec.last_action["kind"], "stop")
+            self.assertIn("stop timed out", rec.last_action["result"])
+            self.assertEqual(registry.by_display(), {})
+
+    def test_record_rejects_trail_name_that_escapes_the_runs_dir(self):
+        backend = FakeBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs_dir = root / "runs"
+            trails_dir = root / "trails"
+            registry = Registry(runs_dir)
+            with self.assertRaises(TrailError):
+                record(backend, registry, runs_dir, trails_dir, "../outside", "sleep 1\n")
+            self.assertFalse(backend.started)
+            self.assertEqual(list(root.glob("outside*")), [])
+            self.assertFalse((root / "outside.json").exists())
+
+    def test_make_run_id_rejects_parent_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp) / "runs"
+            runs_dir.mkdir()
+            with self.assertRaises(TrailError):
+                make_run_id(runs_dir, "../outside", "record")
+            self.assertEqual(list(Path(tmp).iterdir()), [runs_dir])
 
     def test_record_resolves_tap_label_and_replay_uses_ref(self):
         backend = FakeBackend()

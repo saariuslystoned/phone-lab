@@ -381,6 +381,46 @@ class StreamTests(unittest.TestCase):
         finally:
             source_r.stop()
 
+    def test_restart_does_not_spawn_after_halt(self):
+        adb = FakeStreamAdb()
+        d = Display(
+            sf_id="1", unique_id="u1", name="Inner Display", kind="physical",
+            logical_id=0, width=4, height=6, state="ON", owner=None,
+            status_bar_px=0, role="human"
+        )
+        spawned: list[list[str]] = []
+
+        def spawn_recorder(argv):
+            spawned.append(argv)
+            return subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+        source = H264StreamSource(
+            adb, d, max_height=6,
+            spawn_recorder=spawn_recorder,
+            spawn_decoder=lambda argv: subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ),
+        )
+
+        def cleanup(from_restart: bool = False) -> None:
+            source._halt.set()
+            source.recorder = None
+            source.decoder = None
+
+        source._cleanup_processes = cleanup
+        try:
+            source._restart_segment()
+            self.assertEqual(spawned, [])
+        finally:
+            source._halt.set()
+            source.recorder = None
+            source.decoder = None
+            source.stop()
+
     def test_missing_ffmpeg_raises_capture_error(self):
         adb = FakeStreamAdb()
         d = Display(

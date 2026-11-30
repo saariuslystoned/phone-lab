@@ -81,6 +81,20 @@ class RegistryTests(unittest.TestCase):
         by_disp = reg.by_display()
         self.assertEqual(by_disp[98].session_id, "mine")
 
+    def test_session_id_cannot_escape_the_registry_dir(self):
+        with self.assertRaises(ValueError):
+            self.reg.write(rec(sid="../outside"))
+        root = Path(self.tmp.name)
+        self.assertFalse((root / "outside.json").exists())
+        self.assertFalse((root.parent / "outside.json").exists())
+        self.assertEqual(self.reg.load_all(), [])
+
+    def test_device_tag_cannot_escape_the_runs_root(self):
+        root = Path(self.tmp.name) / "runs"
+        with self.assertRaises(ValueError):
+            Registry(root, device_tag="../outside")
+        self.assertFalse((Path(self.tmp.name) / "outside").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
