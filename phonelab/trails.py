@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 TRAIL_SCHEMA = "phone-lab.trail.v1"
-ACTION_KINDS = ("launch", "tap", "set_text", "key", "swipe", "wait_for", "sleep", "resize")
+ACTION_KINDS = ("launch", "tap", "set_text", "key", "swipe", "drag", "wait_for", "sleep", "resize")
 PREDICATE_KINDS = ("fixture_counter", "text_present", "ref_present", "ref_absent")
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$")
@@ -146,12 +146,31 @@ def validate_action(action: dict) -> dict:
     elif kind == "tap":
         ref = res.get("ref")
         label = res.get("label")
-        if not ref and not label:
-            raise TrailError("tap requires a non-empty ref or label")
+        xy = res.get("xy")
+        pct = res.get("pct")
+        if not ref and not label and xy is None and pct is None:
+            raise TrailError("tap requires a non-empty ref, label, xy, or pct")
         if ref is not None and (not isinstance(ref, str) or not ref):
             raise TrailError("tap requires a non-empty ref")
         if label is not None and (not isinstance(label, str) or not label):
             raise TrailError("tap requires a non-empty label")
+        if xy is not None and pct is not None:
+            raise TrailError("tap cannot specify both xy and pct")
+        if xy is not None:
+            if (
+                not isinstance(xy, list)
+                or len(xy) != 2
+                or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in xy)
+            ):
+                raise TrailError("tap 'xy' must be [x, y] non-negative ints")
+        if pct is not None:
+            if (
+                not isinstance(pct, list)
+                or len(pct) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 for v in pct)
+            ):
+                raise TrailError("tap 'pct' must be [fx, fy] numbers in [0.0, 1.0]")
+            res["pct"] = [float(pct[0]), float(pct[1])]
         if "recorded" in res:
             if not isinstance(res["recorded"], dict):
                 raise TrailError("tap action 'recorded' must be an object")
@@ -175,14 +194,40 @@ def validate_action(action: dict) -> dict:
         keycode = res.get("keycode")
         if not isinstance(keycode, str) or not keycode:
             raise TrailError("key requires a non-empty keycode")
-    elif kind == "swipe":
+    elif kind in ("swipe", "drag"):
         frm = res.get("from")
         to = res.get("to")
-        if not isinstance(frm, list) or len(frm) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in frm):
-            raise TrailError("swipe requires 'from' as [x, y] ints")
-        if not isinstance(to, list) or len(to) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in to):
-            raise TrailError("swipe requires 'to' as [x, y] ints")
-        res["duration_ms"] = int(res.get("duration_ms", 300))
+        from_pct = res.get("from_pct")
+        to_pct = res.get("to_pct")
+        has_xy = frm is not None or to is not None
+        has_pct = from_pct is not None or to_pct is not None
+        if has_xy and has_pct:
+            raise TrailError(f"{kind} cannot mix pixel and pct coordinates")
+        if has_pct:
+            if (
+                not isinstance(from_pct, list)
+                or len(from_pct) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 for v in from_pct)
+            ):
+                raise TrailError(f"{kind} requires 'from_pct' as [fx, fy] in [0.0, 1.0]")
+            if (
+                not isinstance(to_pct, list)
+                or len(to_pct) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 for v in to_pct)
+            ):
+                raise TrailError(f"{kind} requires 'to_pct' as [fx, fy] in [0.0, 1.0]")
+            res["from_pct"] = [float(from_pct[0]), float(from_pct[1])]
+            res["to_pct"] = [float(to_pct[0]), float(to_pct[1])]
+        else:
+            if not isinstance(frm, list) or len(frm) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in frm):
+                raise TrailError(f"{kind} requires 'from' as [x, y] ints")
+            if not isinstance(to, list) or len(to) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in to):
+                raise TrailError(f"{kind} requires 'to' as [x, y] ints")
+        default_dur = 500 if kind == "drag" else 300
+        dur = res.get("duration_ms", default_dur)
+        if isinstance(dur, bool) or not isinstance(dur, int) or dur <= 0:
+            raise TrailError(f"{kind} duration_ms must be a positive integer")
+        res["duration_ms"] = int(dur)
     elif kind == "sleep":
         ms = res.get("ms")
         if not isinstance(ms, int) or isinstance(ms, bool) or ms <= 0:
@@ -266,6 +311,12 @@ def _default_step_name(action: dict, predicate: dict | None) -> str:
         pkg = action.get("package", "")
         return "launch fixture" if pkg == "ai.cua.fixture.notes" else f"launch {pkg}"
     if kind == "tap":
+        if action.get("xy") is not None:
+            xy = action["xy"]
+            return f"tap xy:{xy[0]},{xy[1]}"
+        if action.get("pct") is not None:
+            pct = action["pct"]
+            return f"tap pct:{pct[0]},{pct[1]}"
         if "label" in action and not action.get("ref"):
             return f"tap {action['label']}"
         return f"tap {action.get('ref', '')}"
@@ -279,8 +330,8 @@ def _default_step_name(action: dict, predicate: dict | None) -> str:
         return f"set_text {action.get('ref', '')}"
     if kind == "key":
         return f"key {action.get('keycode', '')}"
-    if kind == "swipe":
-        return "swipe"
+    if kind in ("swipe", "drag"):
+        return kind
     if kind == "sleep":
         return f"sleep {action.get('ms', '')}ms"
     if kind == "resize":
@@ -422,13 +473,33 @@ def parse_script_line(line: str) -> dict | None:
             action["extras"] = extras
     elif kind == "tap":
         if len(tokens) < 2:
-            raise TrailError("tap requires ref or label")
+            raise TrailError("tap requires ref, label, xy:X,Y, or pct:FX,FY")
         target = tokens[1]
         if target.startswith("label:"):
             label = target[len("label:"):]
             if not label:
                 raise TrailError("tap requires non-empty label")
             action = {"kind": "tap", "label": label}
+        elif target.startswith("xy:"):
+            raw = target[len("xy:"):]
+            parts = [p.strip() for p in raw.split(",")]
+            if len(parts) != 2:
+                raise TrailError(f"invalid tap xy target: {target!r}")
+            try:
+                x, y = int(parts[0]), int(parts[1])
+            except ValueError:
+                raise TrailError(f"tap xy coordinates must be integers: {target!r}") from None
+            action = {"kind": "tap", "xy": [x, y]}
+        elif target.startswith("pct:"):
+            raw = target[len("pct:"):]
+            parts = [p.strip() for p in raw.split(",")]
+            if len(parts) != 2:
+                raise TrailError(f"invalid tap pct target: {target!r}")
+            try:
+                fx, fy = float(parts[0]), float(parts[1])
+            except ValueError:
+                raise TrailError(f"tap pct coordinates must be floats: {target!r}") from None
+            action = {"kind": "tap", "pct": [fx, fy]}
         else:
             action = {"kind": "tap", "ref": target}
     elif kind == "set_text":
@@ -452,20 +523,39 @@ def parse_script_line(line: str) -> dict | None:
             raise TrailError("key requires keycode")
         keycode = tokens[1]
         action = {"kind": "key", "keycode": keycode}
-    elif kind == "swipe":
-        if len(tokens) < 5:
-            raise TrailError("swipe requires x1 y1 x2 y2")
-        try:
-            x1, y1, x2, y2 = int(tokens[1]), int(tokens[2]), int(tokens[3]), int(tokens[4])
-        except ValueError:
-            raise TrailError("swipe coordinates must be integers")
-        duration_ms = 300
-        if len(tokens) >= 6:
+    elif kind in ("swipe", "drag"):
+        default_dur = 500 if kind == "drag" else 300
+        if len(tokens) >= 3 and tokens[1].startswith("pct:") and tokens[2].startswith("pct:"):
+            p1 = [p.strip() for p in tokens[1][len("pct:"):].split(",")]
+            p2 = [p.strip() for p in tokens[2][len("pct:"):].split(",")]
+            if len(p1) != 2 or len(p2) != 2:
+                raise TrailError(f"{kind} pct coordinates must be pct:FX,FY")
             try:
-                duration_ms = int(tokens[5])
+                fp = [float(p1[0]), float(p1[1])]
+                tp = [float(p2[0]), float(p2[1])]
             except ValueError:
-                raise TrailError("swipe duration must be integer")
-        action = {"kind": "swipe", "from": [x1, y1], "to": [x2, y2], "duration_ms": duration_ms}
+                raise TrailError(f"{kind} pct coordinates must be floats") from None
+            duration_ms = default_dur
+            if len(tokens) >= 4:
+                try:
+                    duration_ms = int(tokens[3])
+                except ValueError:
+                    raise TrailError(f"{kind} duration must be integer") from None
+            action = {"kind": kind, "from_pct": fp, "to_pct": tp, "duration_ms": duration_ms}
+        else:
+            if len(tokens) < 5:
+                raise TrailError(f"{kind} requires x1 y1 x2 y2")
+            try:
+                x1, y1, x2, y2 = int(tokens[1]), int(tokens[2]), int(tokens[3]), int(tokens[4])
+            except ValueError:
+                raise TrailError(f"{kind} coordinates must be integers") from None
+            duration_ms = default_dur
+            if len(tokens) >= 6:
+                try:
+                    duration_ms = int(tokens[5])
+                except ValueError:
+                    raise TrailError(f"{kind} duration must be integer") from None
+            action = {"kind": kind, "from": [x1, y1], "to": [x2, y2], "duration_ms": duration_ms}
     elif kind == "sleep":
         if len(tokens) < 2:
             raise TrailError("sleep requires ms")
@@ -574,7 +664,7 @@ def derive_predicate(kind: str, action: dict, observed: dict | None = None) -> d
         if ref:
             return {"kind": "ref_present", "ref": ref, "timeout_ms": timeout_ms}
         return None
-    if kind in ("tap", "key", "swipe"):
+    if kind in ("tap", "key", "swipe", "drag"):
         ref = action.get("ref")
         if ref:
             return {"kind": "ref_present", "ref": ref, "timeout_ms": timeout_ms}

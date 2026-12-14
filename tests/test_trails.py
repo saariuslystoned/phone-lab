@@ -285,6 +285,35 @@ class TrailsUnitTests(unittest.TestCase):
         self.assertEqual(steps[1]["action"], {"kind": "set_text", "label": "Search field", "text": "hello", "clear_first": True})
         self.assertEqual(steps[1]["name"], "set_text Search field")
 
+    def test_zero_a11y_tap_xy_pct_and_drag_script_and_validation(self):
+        script = """
+        tap xy:500,900
+        tap pct:0.5,0.45
+        drag 100 200 300 400
+        drag 10 20 30 40 750
+        drag pct:0.5,0.8 pct:0.5,0.2 600
+        swipe pct:0.2,0.5 pct:0.8,0.5
+        """
+        steps = parse_script(script)
+        self.assertEqual(len(steps), 6)
+        self.assertEqual(steps[0]["action"], {"kind": "tap", "xy": [500, 900]})
+        self.assertEqual(steps[0]["name"], "tap xy:500,900")
+        self.assertEqual(steps[1]["action"], {"kind": "tap", "pct": [0.5, 0.45]})
+        self.assertEqual(steps[1]["name"], "tap pct:0.5,0.45")
+        self.assertEqual(steps[2]["action"], {"kind": "drag", "from": [100, 200], "to": [300, 400], "duration_ms": 500})
+        self.assertEqual(steps[3]["action"], {"kind": "drag", "from": [10, 20], "to": [30, 40], "duration_ms": 750})
+        self.assertEqual(steps[4]["action"], {"kind": "drag", "from_pct": [0.5, 0.8], "to_pct": [0.5, 0.2], "duration_ms": 600})
+        self.assertEqual(steps[5]["action"], {"kind": "swipe", "from_pct": [0.2, 0.5], "to_pct": [0.8, 0.5], "duration_ms": 300})
+
+        with self.assertRaises(TrailError):
+            validate_action({"kind": "tap", "xy": [10, 20], "pct": [0.5, 0.5]})
+        with self.assertRaises(TrailError):
+            validate_action({"kind": "tap", "pct": [1.5, 0.5]})
+        with self.assertRaises(TrailError):
+            validate_action({"kind": "drag", "from": [0, 0], "to_pct": [0.5, 0.5]})
+        with self.assertRaises(TrailError):
+            validate_action({"kind": "drag", "from": [0, 0], "to": [10, 10], "duration_ms": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

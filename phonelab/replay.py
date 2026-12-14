@@ -786,7 +786,26 @@ class Runner:
         node_index = None
         trees_heal: dict[str, str] | None = None
 
-        if kind in ("tap", "set_text"):
+        if kind == "tap" and (step.action.get("xy") is not None or step.action.get("pct") is not None):
+            from phonelab.driving import DriveError, parse_xy, resolve_coordinates
+
+            try:
+                inv = self.backend.inventory()
+                target_disp = next((d for d in inv if d.logical_id == display_id), None)
+                if target_disp is not None:
+                    tap_x, tap_y = resolve_coordinates(
+                        target_disp,
+                        xy=step.action.get("xy"),
+                        pct=step.action.get("pct"),
+                    )
+                elif step.action.get("xy") is not None:
+                    tap_x, tap_y = parse_xy(step.action["xy"])
+                else:
+                    raise DriveError(f"cannot resolve pct coordinates: display {display_id} not found")
+            except DriveError as exc:
+                status = "error"
+                message = str(exc)
+        elif kind in ("tap", "set_text"):
             label = step.action.get("label")
             ref = step.action.get("ref", "")
             if not ref and label:
@@ -909,13 +928,11 @@ class Runner:
                                 am_cmd.extend(["--es", k, v])
                         # adb joins the argv with spaces for the device shell: quote every argument.
                         am_out = self.backend.shell(*[shlex.quote(a) for a in am_cmd], timeout=AM_START_TIMEOUT_S)
-                        am_lines = [ln.strip() for ln in (am_out or "").splitlines()]
-                        am_errors = [ln for ln in am_lines if ln.startswith("Error")]
-                        am_status = [ln for ln in am_lines if ln.startswith("Status:")]
-                        if am_errors:
-                            raise RuntimeError(f"am start failed: {am_errors[-1]}")
-                        if am_status and am_status[-1].split(":", 1)[1].strip() != "ok":
-                            raise RuntimeError(f"am start failed: {am_status[-1]}")
+                        from phonelab.driving import parse_am_start_error
+
+                        am_err = parse_am_start_error(am_out, pkg, activity)
+                        if am_err:
+                            raise RuntimeError(am_err)
                         self.target_id = None
                         if self.session_record:
                             self.session_record.package = pkg
@@ -978,14 +995,33 @@ class Runner:
                     keycode = step.action["keycode"]
                     self.backend.shell("input", "-d", str(display_id), "keyevent", keycode)
                     action_detail.update({"keycode": keycode})
-                elif kind == "swipe":
-                    frm = step.action["from"]
-                    to = step.action["to"]
-                    dur = step.action.get("duration_ms", 300)
-                    self.backend.shell(
-                        "input", "-d", str(display_id), "swipe",
-                        str(frm[0]), str(frm[1]), str(to[0]), str(to[1]), str(dur),
-                    )
+                elif kind in ("swipe", "drag"):
+                    from phonelab.driving import DriveError, drag_xy, resolve_coordinates, swipe_xy
+
+                    dur = step.action.get("duration_ms", 500 if kind == "drag" else 300)
+                    if step.action.get("from_pct") is not None and step.action.get("to_pct") is not None:
+                        inv = self.backend.inventory()
+                        target_disp = next((d for d in inv if d.logical_id == display_id), None)
+                        if target_disp is None:
+                            raise DriveError(f"cannot resolve pct coordinates: display {display_id} not found")
+                        p1 = resolve_coordinates(target_disp, pct=step.action["from_pct"])
+                        p2 = resolve_coordinates(target_disp, pct=step.action["to_pct"])
+                        frm = [p1[0], p1[1]]
+                        to = [p2[0], p2[1]]
+                    else:
+                        frm = list(step.action["from"])
+                        to = list(step.action["to"])
+                        if kind == "drag":
+                            inv = self.backend.inventory()
+                            target_disp = next((d for d in inv if d.logical_id == display_id), None)
+                            if target_disp is not None:
+                                p1 = resolve_coordinates(target_disp, xy=frm)
+                                p2 = resolve_coordinates(target_disp, xy=to)
+                                frm, to = [p1[0], p1[1]], [p2[0], p2[1]]
+                    if kind == "drag":
+                        drag_xy(self.backend, frm[0], frm[1], to[0], to[1], duration_ms=dur, logical_id=display_id)
+                    else:
+                        swipe_xy(self.backend, frm[0], frm[1], to[0], to[1], duration_ms=dur, logical_id=display_id)
                     action_detail.update({"from": frm, "to": to, "duration_ms": dur})
                 elif kind == "sleep":
                     ms = step.action["ms"]

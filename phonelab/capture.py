@@ -1,17 +1,21 @@
 """Per-display capture threads and the capture manager that joins displays to sessions."""
 from __future__ import annotations
 
+import argparse
+import hashlib
 import io
+import json
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from . import displays as display_model
-from .adb import Adb, AdbError
+from .adb import Adb, AdbError, PNG_SIGNATURE
 from .displays import Display
 from .sessions import Registry
 
@@ -289,3 +293,283 @@ class CaptureManager:
                 entry["session"] = match if match else {"state": "unknown"}
             out.append(entry)
         return {"displays": out, "inventory_error": self.inventory_error, "inventories": self.inventories}
+
+
+def strip_png_prefix(data: bytes) -> tuple[bytes, bool]:
+    """Strip any text/warning prefix before the PNG signature and validate IHDR/IEND chunks.
+
+    Returns `(clean_png, had_prefix)`. Raises `CaptureError` if the payload is not a valid PNG.
+    """
+    if not data:
+        raise CaptureError("screencap returned empty output")
+    idx = data.find(PNG_SIGNATURE)
+    if idx < 0:
+        raise CaptureError("no PNG signature found in screencap output")
+    had_prefix = idx > 0
+    stripped = data[idx:]
+    if len(stripped) < 45:
+        raise CaptureError("truncated PNG payload (missing IHDR/IEND)")
+    pos = len(PNG_SIGNATURE)
+    has_ihdr = False
+    has_iend = False
+    while pos + 12 <= len(stripped):
+        length = int.from_bytes(stripped[pos:pos + 4], "big")
+        ctype = stripped[pos + 4:pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > len(stripped):
+            break
+        if pos == len(PNG_SIGNATURE) and ctype == b"IHDR" and length == 13:
+            has_ihdr = True
+        if ctype == b"IEND" and length == 0:
+            has_iend = True
+            stripped = stripped[:chunk_end]
+            break
+        pos = chunk_end
+    if not (has_ihdr and has_iend):
+        raise CaptureError("corrupt or truncated PNG (missing IHDR/IEND)")
+    return stripped, had_prefix
+
+
+def analyze_frame_nonblack(
+    png: bytes,
+    *,
+    min_bytes: int = 10_000,
+    min_luma_mean: float = 3.0,
+    min_luma_std: float = 1.0,
+    min_unique_colors: int = 8,
+) -> dict:
+    """Analyze a PNG frame to verify it is non-black / non-blank."""
+    clean_png, _ = strip_png_prefix(png)
+    byte_size = len(clean_png)
+    with Image.open(io.BytesIO(clean_png)) as img:
+        width, height = img.size
+        luma_stat = ImageStat.Stat(img.convert("L"))
+        luma_mean = float(luma_stat.mean[0])
+        luma_std = float(luma_stat.stddev[0])
+        max_colors = max(4096, int(min_unique_colors))
+        colors = img.convert("RGB").getcolors(maxcolors=max_colors)
+        if colors is None:
+            unique_colors = max_colors + 1
+            unique_capped = True
+        else:
+            unique_colors = len(colors)
+            unique_capped = False
+
+    reasons: list[str] = []
+    if byte_size < min_bytes:
+        reasons.append(f"bytes {byte_size} < min_bytes {min_bytes}")
+    if luma_mean < min_luma_mean:
+        reasons.append(f"luma_mean {luma_mean:.2f} < min_luma_mean {min_luma_mean}")
+    if luma_std < min_luma_std:
+        reasons.append(f"luma_std {luma_std:.2f} < min_luma_std {min_luma_std}")
+    if unique_colors < min_unique_colors:
+        reasons.append(f"unique_colors {unique_colors} < min_unique_colors {min_unique_colors}")
+
+    passed = len(reasons) == 0
+    return {
+        "ok": passed,
+        "nonblack": passed,
+        "width": width,
+        "height": height,
+        "bytes": byte_size,
+        "luma_mean": round(luma_mean, 4),
+        "luma_std": round(luma_std, 4),
+        "unique_colors": unique_colors,
+        "unique_colors_capped": unique_capped,
+        "reasons": reasons,
+    }
+
+
+def _crop_top_rows(png: bytes, crop_px: int) -> bytes:
+    with Image.open(io.BytesIO(png)) as img:
+        w, h = img.size
+        crop = max(0, min(int(crop_px), h - 1))
+        if crop <= 0:
+            return png
+        cropped = img.crop((0, crop, w, h))
+        out = io.BytesIO()
+        cropped.save(out, format="PNG")
+        return out.getvalue()
+
+
+def _grab_raw_screencap(adb: Adb, sf_id: str) -> bytes:
+    if hasattr(adb, "exec_out"):
+        raw = adb.exec_out("screencap", "-p", "-d", sf_id)
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            return bytes(raw)
+    if hasattr(adb, "screencap"):
+        raw = adb.screencap(sf_id)
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            return bytes(raw)
+    raise CaptureError("screencap returned no PNG")
+
+
+def _capture_output_paths(
+    out_path: str | Path | None,
+    device_dir: Path | None,
+    display: Display,
+    burst: int,
+) -> tuple[list[Path], Path]:
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    panel_tag = display.panel_role or display.role or "display"
+    if out_path is not None:
+        base = Path(out_path)
+        if burst == 1:
+            return [base], base.with_suffix(".json")
+        if base.suffix.lower() == ".png":
+            frames = [base.with_name(f"{base.stem}-{i + 1:03d}.png") for i in range(burst)]
+            return frames, base.with_suffix(".json")
+        frames = [base / f"frame-{i + 1:03d}.png" for i in range(burst)]
+        return frames, base / "capture.json"
+
+    root = (Path(device_dir) / "captures") if device_dir else Path("captures")
+    if burst == 1:
+        png_path = root / f"capture-{panel_tag}-{stamp}.png"
+        return [png_path], png_path.with_suffix(".json")
+    burst_dir = root / f"capture-{panel_tag}-{stamp}"
+    frames = [burst_dir / f"frame-{i + 1:03d}.png" for i in range(burst)]
+    return frames, burst_dir / "capture.json"
+
+
+def capture_still(
+    adb: Adb,
+    *,
+    display_selector: str | int | None = None,
+    out_path: str | Path | None = None,
+    assert_nonblack: bool = False,
+    min_bytes: int = 10_000,
+    crop_status_bar: bool = False,
+    burst: int = 1,
+    interval_ms: int = 500,
+    displays: list[Display] | None = None,
+    device_dir: Path | None = None,
+) -> dict:
+    """Capture one or a burst of verified PNG stills from a resolved display and write a JSON manifest."""
+    redact = getattr(adb, "redact", lambda s: s)
+    try:
+        all_displays = displays if displays is not None else display_model.inventory(adb)
+        display = display_model.resolve_display(all_displays, display_selector)
+    except (AdbError, ValueError) as exc:
+        return {"ok": False, "error": redact(str(exc)), "exit_code": 1}
+
+    if display.state == "OFF":
+        return {
+            "ok": False,
+            "error": redact(f"display {display.name!r} (logical {display.logical_id}) is OFF"),
+            "display": display_model.to_json(display),
+            "exit_code": 1,
+        }
+
+    burst_n = max(1, int(burst))
+    crop_px = int(display.status_bar_px or 0) if crop_status_bar else 0
+    frame_paths, manifest_path = _capture_output_paths(out_path, device_dir, display, burst_n)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    frames_meta: list[dict] = []
+    all_ok = True
+    errors: list[str] = []
+
+    for idx, fpath in enumerate(frame_paths):
+        if idx > 0 and interval_ms > 0:
+            time.sleep(interval_ms / 1000.0)
+        t0 = time.time()
+        try:
+            raw = _grab_raw_screencap(adb, display.sf_id)
+            png_bytes, had_prefix = strip_png_prefix(raw)
+        except (AdbError, CaptureError) as exc:
+            msg = redact(str(exc))
+            all_ok = False
+            errors.append(msg)
+            frames_meta.append({"index": idx, "ok": False, "error": msg, "path": redact(str(fpath))})
+            continue
+
+        if crop_px > 0:
+            png_bytes = _crop_top_rows(png_bytes, crop_px)
+
+        analysis = analyze_frame_nonblack(png_bytes, min_bytes=min_bytes)
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_bytes(png_bytes)
+        sha = hashlib.sha256(png_bytes).hexdigest()
+        frame_ok = True
+        if assert_nonblack and not analysis["ok"]:
+            frame_ok = False
+            all_ok = False
+            errors.extend(analysis["reasons"])
+
+        frames_meta.append({
+            "index": idx,
+            "ok": frame_ok,
+            "path": redact(str(fpath)),
+            "sha256": sha,
+            "had_prefix": had_prefix,
+            "capture_ms": int((time.time() - t0) * 1000),
+            **analysis,
+        })
+
+    result = {
+        "schema": "phone-lab.capture.v1",
+        "ok": all_ok,
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "display": display_model.to_json(display),
+        "crop_status_bar_px": crop_px,
+        "assert_nonblack": bool(assert_nonblack),
+        "min_bytes": int(min_bytes),
+        "burst": burst_n,
+        "frames": frames_meta,
+        "path": redact(str(frame_paths[0])),
+        "manifest_path": redact(str(manifest_path)),
+        "exit_code": 0 if all_ok else 1,
+    }
+    if errors:
+        result["error"] = redact("; ".join(dict.fromkeys(errors)))
+
+    manifest_path.write_text(redact(json.dumps(result, indent=2)))
+    return result
+
+
+def register_capture_cli(subparsers: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Register the `capture` subcommand and return its parser."""
+    cap = subparsers.add_parser(
+        "capture",
+        help="capture one or a burst of still PNGs from a display",
+        parents=[device_parent],
+    )
+    cap.add_argument("--display", default=None, help="display selector: active, inner, cover, agent, logical id, or sf_id")
+    cap.add_argument("--out", default=None, help="output PNG path (or directory for burst)")
+    cap.add_argument("--assert-nonblack", action="store_true", help="fail if captured frame looks black/blank")
+    cap.add_argument("--min-bytes", type=int, default=10_000, help="minimum PNG byte size for --assert-nonblack")
+    cap.add_argument("--crop-status-bar", action="store_true", help="crop display status_bar_px from top of PNG")
+    cap.add_argument("--burst", type=int, default=1, help="number of frames to capture")
+    cap.add_argument("--interval-ms", type=int, default=500, help="delay between burst frames in ms")
+    if "--json" not in cap._option_string_actions:
+        cap.add_argument("--json", action="store_true", help="print result JSON to stdout")
+    if "--runs-dir" not in cap._option_string_actions:
+        cap.add_argument("--runs-dir", default="runs/phone-lab-runs")
+    if "--device-tag" not in cap._option_string_actions:
+        cap.add_argument("--device-tag", help="override the device tag (derived from model by default)")
+    return cap
+
+
+def handle_capture_cli(args: argparse.Namespace, adb: Adb, device_dir: Path) -> int:
+    """Execute `phonelab capture` and return the process exit code."""
+    redact = getattr(adb, "redact", lambda s: s)
+    result = capture_still(
+        adb,
+        display_selector=args.display,
+        out_path=args.out,
+        assert_nonblack=args.assert_nonblack,
+        min_bytes=args.min_bytes,
+        crop_status_bar=args.crop_status_bar,
+        burst=args.burst,
+        interval_ms=args.interval_ms,
+        device_dir=device_dir,
+    )
+    if args.json:
+        print(redact(json.dumps(result, indent=2)))
+    elif result.get("ok"):
+        for f in result.get("frames", []):
+            print(redact(f"{f['path']} ({f['width']}x{f['height']}, {f['bytes']} bytes)"))
+    else:
+        import sys
+        print(redact(f"error: {result.get('error', 'capture failed')}"), file=sys.stderr)
+    return int(result.get("exit_code", 0 if result.get("ok") else 1))

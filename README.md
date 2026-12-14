@@ -45,10 +45,31 @@ python3 -m phonelab tree 0                      # element tree of logical displa
 python3 -m phonelab tree 0 --app com.example.app # include specific third-party app in tree dump
 python3 -m phonelab marks 0                     # numbered tap targets: overlay PNG + JSON ("tap 3")
 python3 -m phonelab tap 0 '#3' --expect-ref e7f67h  # tap mark 3; refuses if it is no longer that ref
+python3 -m phonelab tap --pct 0.5,0.45              # zero-a11y normalized tap on the active display
+python3 -m phonelab drag --from-pct 0.5,0.8 --to-pct 0.5,0.2
+python3 -m phonelab swipe 540 1500 540 400 --display active
+python3 -m phonelab key KEYCODE_BACK --display active
+python3 -m phonelab launch com.example.app --activity .MainActivity --fresh
+python3 -m phonelab dismiss-modals                  # dismiss 16 KiB / legacy SDK / ANR dialogs
+python3 -m phonelab tree 0 --fallback-uiautomator   # dump via uiautomator XML when treedump.jar is absent
+python3 -m phonelab capture --display active --assert-nonblack --json
+python3 -m phonelab record --duration 15 --display active --json
+python3 -m phonelab ssim ref.png cand.png --min-ssim 0.95 --json
+python3 -m phonelab stage-driver libdriver.so --dest run-as --package com.example.debug
+python3 -m phonelab check-maps com.example.debug libdriver.so
+python3 -m phonelab verify-apk com.example.debug --expected-sha256 <hex>
 python3 -m phonelab serve --driver /path/to/cua-driver --app com.example.app
 python3 -m phonelab trail record my_script.txt --name my-trail --app com.example.app
 python3 -m phonelab trail replay my-trail.json --app com.example.app
 ```
+
+### Visual proof, zero-a11y driving, and driver staging (Tier 1 & Tier 2)
+
+- **Foldable posture & visual proof (Tier 1 #3):** `phonelab capture` strips multi-display PNG prefixes, rejects black/blank frames (`--assert-nonblack`), supports bursts, and resolves foldable cover/inner/active displays (`detect_posture`, `resolve_display`). `phonelab record` records MP4 clips via `screenrecord`, verifies streams with `ffprobe`, extracts a keyframe PNG, and cleans device temp files. `phonelab ssim` compares still PNGs or directories offline with Wang et al. luminance SSIM, shift alignment, and optional crops.
+- **Zero-a11y driving & `uiautomator` fallback (Tier 1 #4):** `tree`, `marks`, and `tap` automatically fall back to `uiautomator dump` XML (`--fallback-uiautomator` / `--no-fallback`) with a delimiter-safe parser and zero-width character stripping. Direct coordinate driving (`tap --xy`/`--pct`, `drag`, `swipe`, `key`, `launch` with `am start` error diagnostics, `dismiss-modals`, and `drag`/`xy`/`pct` trail steps) drives apps without an accessibility tree.
+- **Driver staging & verification (Tier 2 #7):** `phonelab stage-driver` verifies pure-Python ELF32/ELF64 16 KiB `PT_LOAD` alignment (with Zip-Slip-safe `.apk`/`.adpkg.zip` `.so` scanning) and SHA-256 digests when staging to `/sdcard/Download/` or a debuggable `run-as` container. `phonelab check-maps` inspects `/proc/<pid>/maps` (`run-as` -> `shell` -> `su -c`) and flags SwiftShader/pastel/stock vendor Vulkan fallbacks; `phonelab verify-apk` checks `pm path` + `sha256sum`.
+- **Packaging, resolver, dedupe & locks (Tier 1 #1, #5):** Installable via `pip install -e .` / `pipx install .` (`phonelab` console script + `python3 -m phonelab`), standardized `--json` output, friendly device aliases (`--device rango`), USB-over-Wi-Fi deduplication, `phonelab connect`, and cooperative exclusive device locking (`phonelab lock`) with live busy-process checks.
+- **Unrooted vitals & fault forensics (Tier 1 #2, Tier 2 #6):** `phonelab vitals` and `phonelab bench` collect battery/power (mW/mJ), HAL thermal zones, `SurfaceFlinger --latency`, `gfxinfo framestats`, and GPU devfreq with `--wait-cool`, `--require-unplugged`, `--taskset`, and brightness save/restore; `phonelab faults` captures before/after `logcat`/`dropbox`/kernel/PVR deltas and preflight stuck-GPU checks.
 
 Other agents' emulators, phones, and phone-lab instances can share the
 machine: phone-lab never picks an `emulator-*` device on its own, and with

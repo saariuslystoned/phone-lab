@@ -1,4 +1,4 @@
-"""CLI: `python3 -m phonelab devices | connect | lock | inventory | serve | cua demo | tree | marks | tap | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | capture | record | ssim | tree | marks | tap | drag | swipe | key | launch | dismiss-modals | stage-driver | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
@@ -11,11 +11,22 @@ import time
 from pathlib import Path
 
 from .adb import Adb, AdbError, redact_text
+from .capture import handle_capture_cli, register_capture_cli
 from .devices import connect_wireless, enable_tcpip, list_devices, pair_wireless
-from .displays import inventory, to_json
+from .displays import inventory, resolve_display, to_json
+from .driving import (
+    DriveError,
+    handle_driving_cli,
+    register_driving_cli,
+    resolve_coordinates,
+    tap_xy,
+)
 from .faults import handle_faults_cli, register_faults_cli
 from .lock import LockError, acquire_lock, device_guard, device_lock_key, lock_status, release_lock, renew_lock
+from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
+from .ssim import handle_ssim_cli, register_ssim_cli
+from .staging import handle_staging_cli, register_staging_cli
 from .vitals import handle_bench_cli, handle_vitals_cli, register_bench_cli, register_vitals_cli
 
 DEFAULT_RUNS_DIR = "runs/phone-lab-runs"
@@ -35,6 +46,86 @@ def _resolve_treedump_jar(cli_val: str | None) -> Path | None:
 
 def _ms(start: float) -> int:
     return int((time.time() - start) * 1000)
+
+
+def _add_fallback_flags(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--fallback-uiautomator",
+        action="store_true",
+        help="use `uiautomator dump` XML directly instead of treedump.jar",
+    )
+    group.add_argument(
+        "--no-fallback",
+        action="store_true",
+        help="fail instead of falling back to `uiautomator dump` if treedump.jar is missing or fails to attach",
+    )
+
+
+class _FallbackDumper:
+    """Try TreeDumper when jar exists and is not bypassed; fall back to UiautomatorDumper when allowed."""
+
+    def __init__(
+        self,
+        adb: Adb,
+        jar: Path | None,
+        pkgs: tuple[str, ...],
+        *,
+        force_uiautomator: bool = False,
+        allow_fallback: bool = True,
+    ) -> None:
+        self.adb = adb
+        self.jar = jar
+        self.pkgs = pkgs
+        self.force_uiautomator = force_uiautomator
+        self.allow_fallback = allow_fallback
+        self._treedump = None
+        self._using_uiautomator = False
+
+    def start(self) -> None:
+        from .tree import TreeDumper, TreeError
+
+        if self.force_uiautomator or self.jar is None:
+            if not self.allow_fallback and not self.force_uiautomator:
+                raise TreeError("--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required")
+            self._using_uiautomator = True
+            return
+
+        dumper = TreeDumper(self.adb, self.jar, text_packages=self.pkgs, act_packages=self.pkgs)
+        try:
+            dumper.start()
+            self._treedump = dumper
+        except TreeError:
+            dumper.stop()
+            if not self.allow_fallback:
+                raise
+            self._using_uiautomator = True
+
+    def tree(self, logical_id: int) -> dict:
+        from .tree import TreeError
+        from .uiautomator import UiautomatorDumper
+
+        if self._using_uiautomator or self._treedump is None:
+            return UiautomatorDumper(self.adb).tree(logical_id)
+        try:
+            reply = self._treedump.tree(logical_id)
+            if not reply.get("ok") and self.allow_fallback:
+                fallback = UiautomatorDumper(self.adb).tree(logical_id)
+                if fallback.get("ok"):
+                    return fallback
+            return reply
+        except TreeError:
+            if not self.allow_fallback:
+                raise
+            self._using_uiautomator = True
+            return UiautomatorDumper(self.adb).tree(logical_id)
+
+    def stop(self) -> None:
+        if self._treedump is not None:
+            try:
+                self._treedump.stop()
+            finally:
+                self._treedump = None
 
 
 def _emit_json(payload: dict, adb: Adb | None = None) -> None:
@@ -184,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     tree.add_argument("logical_id", type=int, help="logical display id")
     tree.add_argument("--treedump-jar", help="path to treedump.jar (or set PHONELAB_TREEDUMP_JAR)")
     tree.add_argument("--app", action="append", default=[], help="additional package name for text/act")
+    _add_fallback_flags(tree)
 
     mk = sub.add_parser("marks", help="number the tap targets of a display; write an overlay PNG, print JSON",
                         parents=[device])
@@ -196,16 +288,27 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("--app", action="append", default=[], help="additional package name for text/act")
     mk.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR)
     mk.add_argument("--device-tag", help="override the device tag (derived from model by default)")
+    _add_fallback_flags(mk)
 
-    tp = sub.add_parser("tap", help="tap a mark ('#N') or ref on a display with `input -d`", parents=[device])
-    tp.add_argument("logical_id", type=int, help="logical display id")
-    tp.add_argument("target", help="'#N' (mark number) or a ref")
+    tp = sub.add_parser("tap", help="tap a mark ('#N'), ref, or --xy/--pct coordinates with `input -d`", parents=[device])
+    tp.add_argument("logical_id", nargs="?", type=int, help="logical display id (optional with --xy/--pct)")
+    tp.add_argument("target", nargs="?", help="'#N' (mark number) or a ref")
+    tp.add_argument("--xy", help="pixel coordinates X,Y (bypasses accessibility tree)")
+    tp.add_argument("--pct", help="normalized coordinates FX,FY in [0.0, 1.0] (bypasses accessibility tree)")
+    tp.add_argument("--display", help="display selector for --xy/--pct ('active', 'cover', 'inner', 'agent', or logical id)")
     tp.add_argument("--expect-ref", help="refuse unless the target resolves to this ref (stale-overlay guard)")
     tp.add_argument("--include-system", action="store_true",
                     help="number system windows too (must match the `marks` call)")
     tp.add_argument("--treedump-jar", help="path to treedump.jar (or set PHONELAB_TREEDUMP_JAR)")
     tp.add_argument("--app", action="append", default=[],
                     help="additional package that may be tapped (default: the two Cua apps only)")
+    _add_fallback_flags(tp)
+
+    register_capture_cli(sub, device)
+    register_record_cli(sub, device)
+    register_ssim_cli(sub)
+    register_driving_cli(sub, device)
+    register_staging_cli(sub, device)
 
     srv = sub.add_parser("serve", help="run the live multi-display viewer", parents=[device])
     srv.add_argument("--host", default="127.0.0.1")
@@ -424,8 +527,20 @@ def main(argv: list[str] | None = None) -> int:
         from .trace import serve_trace
         serve_trace(args.host, args.port, Path(args.runs_dir))
         return 0
+    if args.command == "ssim":
+        return handle_ssim_cli(args)
     if args.command == "faults" and getattr(args, "faults_command", None) == "diff":
         return handle_faults_cli(None, args)
+    if args.command == "tap":
+        has_coord = (args.xy is not None) or (args.pct is not None)
+        if has_coord:
+            if args.xy is not None and args.pct is not None:
+                return _emit_error(args, "pass only one of --xy or --pct", code=2)
+            if args.target is not None:
+                return _emit_error(args, "cannot combine positional target with --xy/--pct", code=2)
+        else:
+            if args.logical_id is None or args.target is None:
+                return _emit_error(args, "tap requires `<logical_id> <target>` or `--xy`/`--pct`", code=2)
     if args.command == "cua" and not args.driver:
         return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
     if args.command == "trail":
@@ -456,21 +571,82 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(adb.redact(json.dumps(displays, indent=2)))
         return 0
+    if args.command == "capture":
+        return handle_capture_cli(args, adb, device_dir)
+    if args.command == "record":
+        return handle_record_cli(args, adb, device_dir)
+    if args.command in ("drag", "swipe", "key", "launch", "dismiss-modals"):
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command=args.command,
+                no_lock=args.no_lock,
+            ):
+                driving_rc = handle_driving_cli(args, adb, device_dir)
+                if driving_rc is not None:
+                    return driving_rc
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+    if args.command == "stage-driver":
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command="stage-driver",
+                no_lock=args.no_lock,
+            ):
+                staging_rc = handle_staging_cli(args, adb, device_dir)
+                if staging_rc is not None:
+                    return staging_rc
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+    staging_rc = handle_staging_cli(args, adb, device_dir)
+    if staging_rc is not None:
+        return staging_rc
+    if args.command == "tap" and (args.xy is not None or args.pct is not None):
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command="tap",
+                no_lock=args.no_lock,
+            ):
+                selector = args.display if args.display is not None else (
+                    args.logical_id if args.logical_id is not None else "active"
+                )
+                displays = inventory(adb)
+                target_disp = resolve_display(displays, selector)
+                x, y = resolve_coordinates(target_disp, xy=args.xy, pct=args.pct)
+                if target_disp.logical_id is None:
+                    raise DriveError(f"display {target_disp.name!r} has no logical_id")
+                res = tap_xy(adb, x, y, logical_id=int(target_disp.logical_id))
+                print(adb.redact(json.dumps(res, indent=2)))
+                return 0
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+        except (DriveError, ValueError, AdbError) as exc:
+            return _emit_error(args, str(exc), code=1, adb=adb)
     if args.command == "tree":
         jar = _resolve_treedump_jar(args.treedump_jar)
-        if not jar:
+        allow_fb = not getattr(args, "no_fallback", False)
+        force_uia = bool(getattr(args, "fallback_uiautomator", False))
+        if not jar and not allow_fb and not force_uia:
             return _emit_error(args, "--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", code=2, adb=adb)
-        from .tree import TreeDumper, TreeError, packages_with
+        from .tree import TreeError, packages_with
         from .refs import assign_refs
         try:
             pkgs = packages_with(args.app)
         except TreeError as exc:
             return _emit_error(args, str(exc), code=2, adb=adb)
-        dumper = TreeDumper(adb, jar, text_packages=pkgs, act_packages=pkgs)
+        dumper = _FallbackDumper(adb, jar, pkgs, force_uiautomator=force_uia, allow_fallback=allow_fb)
         try:
             dumper.start()
             reply = dumper.tree(args.logical_id)
-            if reply.get("ok"):
+            if reply.get("ok") and "refs" not in reply:
                 assign_refs(reply)
             print(adb.redact(json.dumps(reply, indent=2)))
             return 0 if reply.get("ok") else 1
@@ -480,14 +656,16 @@ def main(argv: list[str] | None = None) -> int:
             dumper.stop()
     if args.command in ("marks", "tap"):
         jar = _resolve_treedump_jar(args.treedump_jar)
-        if not jar:
+        allow_fb = not getattr(args, "no_fallback", False)
+        force_uia = bool(getattr(args, "fallback_uiautomator", False))
+        if not jar and not allow_fb and not force_uia:
             return _emit_error(args, "--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", code=2, adb=adb)
-        from .tree import TreeDumper, TreeError, packages_with
+        from .tree import TreeError, packages_with
         try:
             pkgs = packages_with(args.app)
         except TreeError as exc:
             return _emit_error(args, str(exc), code=2, adb=adb)
-        dumper = TreeDumper(adb, jar, text_packages=pkgs, act_packages=pkgs)
+        dumper = _FallbackDumper(adb, jar, pkgs, force_uiautomator=force_uia, allow_fallback=allow_fb)
         try:
             if args.command == "marks":
                 dumper.start()
