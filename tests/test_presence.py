@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from phonelab.presence import HEARTBEAT_EVERY_S, SCHEMA, ViewerPresence
 
@@ -151,6 +152,48 @@ class PresenceTests(unittest.TestCase):
         presence.stop()
         self.assertFalse(path.exists())
         presence.stop()
+
+    def test_prune_does_not_delete_a_heartbeat_refreshed_after_the_stale_read(self):
+        presence = ViewerPresence(self.device_dir, host="127.0.0.1", port=8792,
+                                  device_tag="pixel-10-pro-fold", pid=4242,
+                                  clock=lambda: self.time, pid_alive=lambda p: True)
+        presence.start()
+        foreign_pid = 9999
+        foreign_path = self.device_dir / "viewers" / f"{foreign_pid}.json"
+        stale = {
+            "schema": SCHEMA,
+            "pid": foreign_pid,
+            "host": "127.0.0.1",
+            "port": 8793,
+            "url": "http://127.0.0.1:8793/",
+            "device_tag": "pixel-10-pro-fold",
+            "started_at": self.time - 100.0,
+            "heartbeat_at": self.time - 35.0,
+        }
+        fresh = dict(stale)
+        fresh["heartbeat_at"] = self.time
+        foreign_path.write_text(json.dumps(stale))
+        real_read = Path.read_text
+        seen = {"n": 0}
+
+        def read_then_refresh(path, *args, **kwargs):
+            text = real_read(path, *args, **kwargs)
+            if path == foreign_path:
+                seen["n"] += 1
+                if seen["n"] == 1:
+                    foreign_path.write_text(json.dumps(fresh))
+            return text
+
+        with patch.object(Path, "read_text", read_then_refresh):
+            others = presence.others()
+
+        self.assertTrue(foreign_path.exists())
+        self.assertEqual(json.loads(foreign_path.read_text())["heartbeat_at"], self.time)
+        self.assertEqual(others, [{
+            "pid": foreign_pid,
+            "url": "http://127.0.0.1:8793/",
+            "heartbeat_age_s": 0.0,
+        }])
 
 
 if __name__ == "__main__":

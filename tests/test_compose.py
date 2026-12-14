@@ -165,6 +165,51 @@ class FreezeTests(unittest.TestCase):
             self.assertEqual(recent[0]["image"], Path(agent_freeze["image"]).name, "newest first")
             self.assertEqual(recent[1]["image"], Path(all_freeze["image"]).name)
 
+    def test_concurrent_freeze_at_the_same_timestamp_keeps_both_files(self):
+        panels = [(HUMAN, _frame(3, _png(120, 200, (1, 2, 3, 255)))), (AGENT, _frame(4, _png(100, 180, (4, 5, 6, 255))))]
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            gate = threading.Barrier(2)
+            state = {"png_checks": 0}
+            lock = threading.Lock()
+            original = Path.exists
+
+            def gated_exists(path, *args, **kwargs):
+                wait = False
+                if path.name.startswith("freeze-") and path.suffix == ".png":
+                    with lock:
+                        if state["png_checks"] < 2:
+                            state["png_checks"] += 1
+                            wait = True
+                if wait:
+                    gate.wait(timeout=3)
+                return original(path, *args, **kwargs)
+
+            results = [None, None]
+            errors = []
+
+            def run(index):
+                try:
+                    results[index] = freeze(_StubManager(panels, {98: SESSION}), DEVICE, runs)
+                except Exception as exc:
+                    errors.append(exc)
+
+            with patch("phonelab.server.time.time", return_value=1_790_000_000.0):
+                with patch.object(Path, "exists", gated_exists):
+                    threads = [threading.Thread(target=run, args=(i,)) for i in (0, 1)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertTrue(all(item is not None for item in results))
+            images = {item["image"] for item in results}
+            self.assertEqual(len(images), 2)
+            for item in results:
+                manifest = json.loads(Path(item["manifest"]).read_text())
+                self.assertEqual(manifest["image"], Path(item["image"]).name)
+                self.assertTrue(Path(item["image"]).is_file())
+
     def test_http_freeze_endpoint(self):
         panels = [(HUMAN, _frame(3, _png(120, 200, (1, 2, 3, 255)))), (AGENT, _frame(4, _png(100, 180, (4, 5, 6, 255))))]
         with tempfile.TemporaryDirectory() as tmp:

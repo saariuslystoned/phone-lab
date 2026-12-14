@@ -22,6 +22,7 @@ from phonelab.refs import assign_refs, find, label_of, tap_point
 from phonelab.sessions import Registry, SessionRecord
 from phonelab.trace import RUN_SCHEMA, STEP_SCHEMA, TREE_SCHEMA
 from phonelab.trails import (
+    NAME_RE,
     TRAIL_SCHEMA,
     Step,
     Trail,
@@ -74,6 +75,8 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def make_run_id(runs_dir: Path, trail_name: str, kind: str) -> str:
+    if not isinstance(trail_name, str) or not NAME_RE.fullmatch(trail_name):
+        raise TrailError(f"trail name {trail_name!r} is not a safe file name")
     base = f"{trail_name}-{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
     candidate = base
     counter = 2
@@ -611,12 +614,23 @@ class Runner:
         self.resized_displays.clear()
 
         if self.session_record and self.session_record.state == "active":
+            now = time.time()
             try:
                 self.backend.driver.stop(self.session_record.session_id)
-            except Exception:
-                pass
-            now = time.time()
-            self.session_record.state = "stopped"
+            except Exception as exc:
+                self.session_record.state = "lost"
+                if isinstance(exc, CuaError):
+                    result = f"{exc.status}:{exc.reason}"
+                else:
+                    result = f"error:{exc}"
+                self.session_record.last_action = {
+                    "kind": "stop",
+                    "at": now,
+                    "result": result,
+                    "detail": {},
+                }
+            else:
+                self.session_record.state = "stopped"
             self.session_record.updated_at = now
             self.registry.write(self.session_record)
         self.display_id = None
@@ -1174,6 +1188,8 @@ def record(
     cua_density: int | None = None,
     apps: list[str] | tuple[str, ...] | None = None,
 ) -> int:
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise TrailError(f"trail name {name!r} is not a safe file name")
     runs_dir = Path(runs_dir)
     trails_dir = Path(trails_dir)
     parsed_steps = parse_script(script_text)

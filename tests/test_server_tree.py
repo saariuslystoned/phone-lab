@@ -365,6 +365,92 @@ class ServerTreeTests(unittest.TestCase):
         self.assertFalse(data.get("ok"))
         self.assertEqual(data.get("reason"), "refused:device_locked")
 
+    def _increment_ref(self) -> str:
+        _, tree_data, _ = _request_json(f"http://127.0.0.1:{self.port}/api/tree/101")
+        inc_node = next(n for n in tree_data["nodes"] if n.get("id") == "ai.cua.fixture.notes:id/increment")
+        return inc_node["ref"]
+
+    def test_tap_keeps_a_lease_renewed_while_the_tap_was_in_flight(self) -> None:
+        checked = 1_700_000_000.0
+        record = SessionRecord(
+            session_id="s1",
+            label="test session",
+            display_id=101,
+            package="ai.cua.fixture.notes",
+            target_id="t1",
+            state="active",
+            lease_remaining_ms=60000,
+            lease_checked_at=checked,
+            last_action={"kind": "create", "at": checked, "result": "ok", "detail": {}},
+            owner="test_runner",
+            updated_at=checked,
+        )
+        self.registry.write(record)
+        renewed_at = checked + 80
+
+        def tap(sid, snapshot_id, x, y):
+            self.driver.calls.append(("tap", sid, snapshot_id, x, y))
+            current = self.registry.load_all()[0]
+            current.lease_remaining_ms = 55000
+            current.lease_checked_at = renewed_at
+            current.updated_at = renewed_at
+            self.registry.write(current)
+            return {"status": "ok", "data": {}}
+
+        self.driver.tap = tap
+        status, data, _ = _request_json(
+            f"http://127.0.0.1:{self.port}/api/tap",
+            method="POST",
+            data={"logical_id": 101, "ref": self._increment_ref()},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+        saved = self.registry.load_all()[0]
+        self.assertEqual(saved.state, "active")
+        self.assertEqual(saved.lease_checked_at, renewed_at)
+        self.assertEqual(saved.lease_remaining_ms, 55000)
+        self.assertEqual(saved.last_action["kind"], "tap ref")
+        self.assertEqual(saved.last_action["result"], "ok")
+
+    def test_tap_does_not_resurrect_a_session_stopped_while_the_tap_was_in_flight(self) -> None:
+        checked = 1_700_000_000.0
+        record = SessionRecord(
+            session_id="s1",
+            label="test session",
+            display_id=101,
+            package="ai.cua.fixture.notes",
+            target_id="t1",
+            state="active",
+            lease_remaining_ms=60000,
+            lease_checked_at=checked,
+            last_action={"kind": "create", "at": checked, "result": "ok", "detail": {}},
+            owner="test_runner",
+            updated_at=checked,
+        )
+        self.registry.write(record)
+
+        def tap(sid, snapshot_id, x, y):
+            self.driver.calls.append(("tap", sid, snapshot_id, x, y))
+            current = self.registry.load_all()[0]
+            current.state = "stopped"
+            current.updated_at = checked + 10
+            current.last_action = {"kind": "stop", "at": checked + 10, "result": "ok", "detail": {}}
+            self.registry.write(current)
+            return {"status": "ok", "data": {}}
+
+        self.driver.tap = tap
+        status, data, _ = _request_json(
+            f"http://127.0.0.1:{self.port}/api/tap",
+            method="POST",
+            data={"logical_id": 101, "ref": self._increment_ref()},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+        saved = self.registry.load_all()[0]
+        self.assertEqual(saved.state, "stopped")
+        self.assertEqual(saved.last_action["kind"], "stop")
+        self.assertNotIn(101, self.registry.by_display())
+
     def test_act_focus_editor(self) -> None:
         # Pre-populate server.trees[101] by getting tree
         _, tree_data, _ = _request_json(f"http://127.0.0.1:{self.port}/api/tree/101")
