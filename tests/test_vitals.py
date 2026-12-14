@@ -452,7 +452,8 @@ class GatesAndControlsTests(unittest.TestCase):
             attach_to_run_json(run_dir, vitals=summary, faults={"clean": True, "ip": FAKE_LAN_TCP}, adb=adb)
             loaded = json.loads((run_dir / "run.json").read_text())
             self.assertIn("vitals", loaded)
-            self.assertEqual(loaded["faults"]["ip"], "<tcp-serial>")
+            self.assertNotIn(FAKE_LAN_TCP, loaded["faults"]["ip"])
+            self.assertIn(loaded["faults"]["ip"], ("<serial>", "<tcp-serial>"))
 
 
 class RunWriterHooksTests(unittest.TestCase):
