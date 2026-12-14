@@ -1,23 +1,72 @@
 """Thin ADB wrapper: device selection on a shared machine, redaction, screencap."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
+from typing import Sequence
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 EMULATOR_PREFIX = "emulator-"
+
+ADB_TCP_SERIAL_RE = re.compile(
+    r"(?<=adb connect )(?!127\.)(?!0\.0\.0\.0)[^\s'\"]+:\d{1,5}"
+    r"|(?<=adb -s )(?!127\.)(?!0\.0\.0\.0)[^\s'\"]+:\d{1,5}"
+    r"|(?:[A-Za-z0-9._-]+\.)?_adb-tls-(?:connect|pairing)\._tcp(?:\.local)?"
+    r"|(?<![\d.])(?!127\.)(?!0\.0\.0\.0)(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}\b"
+)
+
+SERIAL_INLINE_RE = re.compile(
+    r"(adb\s+-s\s+['\"]?)(?!127\.)(?!0\.0\.0\.0)([^\s'\"]+)(['\"]?)"
+    r"|(ANDROID_SERIAL=['\"]?)(?!127\.)(?!0\.0\.0\.0)([^\s'\";]+)(['\"]?)"
+    r"|(\[(?:ro\.serialno|ro\.boot\.serialno|persist\.sys\.serialno)\]:\s*\[)([^\]]+)(\])"
+    r"|((?:ro\.serialno|ro\.boot\.serialno|persist\.sys\.serialno)\s*[:=]\s*['\"]?)([^\s'\",;\]]+)(['\"]?)"
+    r"|(adb:\s+device\s+['\"])(?!127\.)(?!0\.0\.0\.0)([^'\"]+)(['\"])"
+)
+
+_WIRELESS_TLS_RE = re.compile(r"(?:^|\.)_adb-tls-(?:connect|pairing)\._tcp(?:\.local)?$")
+_HOST_PORT_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):\d{1,5}$")
 
 
 class AdbError(Exception):
     """ADB failed. Messages never contain a device serial."""
 
 
+def is_wireless_serial(serial: str) -> bool:
+    """True when `serial` is an ADB-over-TCP or TLS mDNS wireless target."""
+    s = serial.strip()
+    if not s or s.startswith(EMULATOR_PREFIX):
+        return False
+    return bool(_WIRELESS_TLS_RE.search(s) or _HOST_PORT_RE.match(s))
+
+
+def _scrub_inline_match(match: re.Match[str]) -> str:
+    for idx in (1, 4, 7, 10, 13):
+        prefix = match.group(idx)
+        if prefix is not None:
+            suffix = match.group(idx + 2) or ""
+            return f"{prefix}<serial>{suffix}"
+    return "<serial>"
+
+
+def redact_text(text: str, serials: Sequence[str] = ()) -> str:
+    """Scrub known serials, wireless ADB endpoints, and inline serial markers from `text`."""
+    if not text:
+        return text
+    out = text
+    for serial in sorted({s for s in serials if s}, key=len, reverse=True):
+        out = out.replace(serial, "<serial>")
+    out = ADB_TCP_SERIAL_RE.sub("<serial>", out)
+    out = SERIAL_INLINE_RE.sub(_scrub_inline_match, out)
+    return out
+
+
 def parse_devices(text: str) -> list[dict[str, str]]:
     """Parse `adb devices -l`; only authorized (`device`) rows count.
 
-    Each row carries `serial`, `model` (underscores to spaces) and `kind`:
-    `emulator` for the Android emulator's `emulator-<port>` serials, else `physical`.
+    Each row carries `serial`, `model` (underscores to spaces), `kind` (`emulator`|`physical`),
+    `device` (codename), `product`, and `transport` (`wireless`|`emulator`|`usb`).
     """
     rows = []
     for line in text.splitlines()[1:]:
@@ -31,6 +80,14 @@ def parse_devices(text: str) -> list[dict[str, str]]:
                 row[key] = value
         row["model"] = row.get("model", "unknown").replace("_", " ")
         row["kind"] = "emulator" if row["serial"].startswith(EMULATOR_PREFIX) else "physical"
+        row.setdefault("device", "")
+        row.setdefault("product", "")
+        if row["kind"] == "emulator":
+            row["transport"] = "emulator"
+        elif is_wireless_serial(row["serial"]):
+            row["transport"] = "wireless"
+        else:
+            row["transport"] = "usb"
         rows.append(row)
     return rows
 
@@ -39,9 +96,12 @@ def normalize_model(name: str) -> str:
     return name.replace("_", " ").strip().casefold()
 
 
-def device_tag(model: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "-", model.casefold()).strip("-")
-    return cleaned or "unknown"
+def device_tag(model: str, *, disambiguator: str | None = None) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", model.casefold()).strip("-") or "unknown"
+    if disambiguator:
+        digest = hashlib.sha256(disambiguator.encode("utf-8")).hexdigest()[:6]
+        return f"{cleaned}-{digest}"
+    return cleaned
 
 
 def describe(devices: list[dict[str, str]]) -> str:
@@ -53,21 +113,40 @@ class Adb:
     """One device. Selection order: explicit serial, `ANDROID_SERIAL`, then the single physical device.
 
     Other agents may share the machine with emulators and phones of their own, so emulators are never
-    chosen implicitly (`allow_emulators=True` opts in) and `model` narrows the choice by name.
+    chosen implicitly (`allow_emulators=True` opts in), `model`/`device` narrow the choice, and
+    `wireless=True` prefers wireless ADB when a device is attached over both USB and Wi-Fi.
     """
 
-    def __init__(self, serial: str | None = None, adb: str = "adb", model: str | None = None,
-                 allow_emulators: bool = False) -> None:
+    def __init__(
+        self,
+        serial: str | None = None,
+        adb: str = "adb",
+        model: str | None = None,
+        allow_emulators: bool = False,
+        *,
+        device: str | None = None,
+        wireless: bool = False,
+    ) -> None:
         self.adb = adb
         self.serial = serial or os.environ.get("ANDROID_SERIAL") or None
         self.wanted_model = model
+        self.wanted_device = device
         self.allow_emulators = allow_emulators
+        self.wireless = wireless
         self.model = "unknown"
         self.tag = "unknown"
         self.kind: str | None = None
+        self.transport: str | None = None
+        self.device_codename: str = ""
+        self.hardware_id: str | None = None
+        self.lock_key: str = ""
+        self._known_serials: set[str] = {self.serial} if self.serial else set()
 
     def redact(self, text: str) -> str:
-        return text.replace(self.serial, "<serial>") if self.serial else text
+        serials = set(self._known_serials)
+        if self.serial:
+            serials.add(self.serial)
+        return redact_text(text, tuple(serials))
 
     def _run(self, argv: list[str], timeout: float, binary: bool = False) -> subprocess.CompletedProcess:
         try:
@@ -80,33 +159,41 @@ class Adb:
     def _prefix(self) -> list[str]:
         return [self.adb] + (["-s", self.serial] if self.serial else [])
 
+    def _read_prop_for_serial(self, serial: str, prop: str) -> str:
+        result = self._run([self.adb, "-s", serial, "shell", "getprop", prop], 10)
+        if result.returncode:
+            return ""
+        return result.stdout.strip()
+
     def resolve(self) -> "Adb":
         """Pick the device, or verify the requested one. Error messages name models, never serials."""
-        devices = parse_devices(self._run([self.adb, "devices", "-l"], 15).stdout)
-        if self.serial:
-            match = [d for d in devices if d["serial"] == self.serial]
-            if not match:
-                raise AdbError(f"the requested device is not attached or not authorized; seen: {describe(devices)}")
-            chosen = match[0]
-        else:
-            pool = devices
-            if self.wanted_model:
-                pool = [d for d in pool if normalize_model(d["model"]) == normalize_model(self.wanted_model)]
-            if not self.allow_emulators:
-                pool = [d for d in pool if d["kind"] == "physical"]
-            what = ("device" if self.allow_emulators else "physical device") + (
-                f" with model {self.wanted_model!r}" if self.wanted_model else "")
-            if not pool:
-                hint = ""
-                if not self.allow_emulators and any(d["kind"] == "emulator" for d in devices):
-                    hint = " (emulators are ignored unless --allow-emulators or --serial is given)"
-                raise AdbError(f"no authorized {what} attached; seen: {describe(devices)}{hint}")
-            if len(pool) > 1:
-                raise AdbError(f"{len(pool)} authorized {what}s attached: {describe(pool)}; "
-                               "pass --serial, --model, or set ANDROID_SERIAL")
-            chosen = pool[0]
-        self.serial, self.model, self.kind = chosen["serial"], chosen["model"], chosen["kind"]
-        self.tag = device_tag(self.model)
+        from .devices import resolve_device_rows
+
+        rows = parse_devices(self._run([self.adb, "devices", "-l"], 15).stdout)
+        for row in rows:
+            if row.get("serial") and row.get("kind") != "emulator":
+                self._known_serials.add(row["serial"])
+
+        resolved = resolve_device_rows(
+            rows,
+            serial=self.serial,
+            model=self.wanted_model,
+            device=self.wanted_device,
+            allow_emulators=self.allow_emulators,
+            wireless=self.wireless,
+            prop_reader=self._read_prop_for_serial,
+        )
+        self.serial = resolved["serial"]
+        self.model = resolved["model"]
+        self.kind = resolved["kind"]
+        self.transport = resolved["transport"]
+        self.tag = resolved["tag"]
+        self.device_codename = resolved["codename"]
+        self.hardware_id = resolved["hardware_id"]
+        self.lock_key = resolved["lock_key"]
+        self._known_serials.add(self.serial)
+        for alt in resolved["alternate_serials"]:
+            self._known_serials.add(alt)
         return self
 
     def shell(self, *args: str, timeout: float = 15) -> str:

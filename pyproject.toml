@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phone-lab"
+dynamic = ["version"]
+description = "A local lab for watching and driving Android displays and the agents on them."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = []
+
+[project.optional-dependencies]
+image = ["Pillow>=10.0"]
+all = ["Pillow>=10.0"]
+
+[project.scripts]
+phonelab = "phonelab.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "phonelab.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["phonelab*"]
+
+[tool.setuptools.package-data]
+phonelab = ["ui/*.html"]
