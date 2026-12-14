@@ -1,0 +1,1438 @@
+"""Unrooted Android vitals telemetry, thermal/power gates, and bench wrapper."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import inspect
+import json
+import math
+import os
+import re
+import shlex
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", "dolphin", "winlator", "egggame")
+
+_ADB_TLS_RE = re.compile(
+    r"(?:adb-[A-Za-z0-9._-]+-)?_adb-tls-(?:connect|pairing)\._tcp(?:\.local\.?)?"
+)
+_TCP_HOSTPORT_RE = re.compile(
+    r"\b(?!127\.)(?!0\.0\.0\.0)(?:25[0-5]|2[0-4]\d|[01]?\d\d?)"
+    r"(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}:\d+\b"
+)
+_SERIAL_INLINE_RE = re.compile(
+    r"(?:(?<=\badb\s-s\s)|(?<=\bANDROID_SERIAL=)|(?<=adb: device '))([^\s'\"]+)"
+)
+_PROP_SERIAL_RE = re.compile(
+    r"(\[(?:ro\.serialno|ro\.boot\.serialno|persist\.sys\.serialno)\]:\s*\[)([^\]]*)(\])"
+)
+
+_SHELL_META_RE = re.compile(r"[;&|`$><\\()\[\]{}*?~!\n\r\t'\"]")
+_HEX_MASK_RE = re.compile(r"^0x[0-9a-fA-F]{1,16}$")
+_HEX_LETTERS_RE = re.compile(r"^[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*$")
+_CPU_LIST_RE = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
+
+_BATTERY_STATUS_INT = {
+    1: "Unknown",
+    2: "Charging",
+    3: "Discharging",
+    4: "Not charging",
+    5: "Full",
+}
+
+_THERMAL_TYPE_MAP = {
+    0: "CPU",
+    1: "GPU",
+    2: "BATTERY",
+    3: "SKIN",
+    4: "USB_PORT",
+    5: "POWER_AMPLIFIER",
+    6: "BCL_VOLTAGE",
+    7: "BCL_CURRENT",
+    8: "BCL_PERCENTAGE",
+    9: "NPU",
+    10: "TPU",
+}
+
+_TEMP_RE = re.compile(
+    r"Temperature\{mValue=([^,]+),\s*mType=(-?\d+),\s*mName=([^,]+),\s*mStatus=(-?\d+)\}"
+)
+_COOLING_RE = re.compile(
+    r"CoolingDevice\{mValue=(-?\d+),\s*mType=(-?\d+),\s*mName=([^}]+)\}"
+)
+_SOC_NAME_RE = re.compile(
+    r"(?:^|[^a-z])(cpu|gpu|soc|big|mid|little|cluster|npu|tpu|aur|isp|gxp|apu)(?:[^a-z]|$)", re.I
+)
+_BATTERY_NAME_RE = re.compile(r"(?:^|[^a-z])(battery|batt)(?:[^a-z]|$)", re.I)
+_SKIN_NAME_RE = re.compile(r"(?:^|[^a-z])(skin|virtual-skin|quiet_therm|xo_therm)(?:[^a-z]|$)", re.I)
+_GPU_DEVFREQ_RE = re.compile(r"(gpu|mali|kgsl|adreno|pvr|rgx|g3d)", re.I)
+
+_INT64_SENTINEL = 9_223_372_036_854_775_807
+
+
+class VitalsError(Exception):
+    """Vitals collection or configuration error."""
+
+
+class VitalsGateError(VitalsError):
+    """Fail-closed gate failure carrying the CLI exit code."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def redact_text(text: str, adb: Any = None) -> str:
+    """Scrub device serials, TCP ip:port targets, and _adb-tls-* strings."""
+    if not text:
+        return text
+    if adb is not None and hasattr(adb, "redact"):
+        text = adb.redact(text)
+    text = _ADB_TLS_RE.sub("<wireless-serial>", text)
+    text = _TCP_HOSTPORT_RE.sub("<tcp-serial>", text)
+    text = _SERIAL_INLINE_RE.sub("<serial>", text)
+    text = _PROP_SERIAL_RE.sub(r"\1<serial>\3", text)
+    return text
+
+
+def redact_obj(val: Any, adb: Any = None) -> Any:
+    """Recursively redact all string values inside nested dicts/lists."""
+    if isinstance(val, str):
+        return redact_text(val, adb)
+    if isinstance(val, dict):
+        return {redact_text(str(k), adb) if isinstance(k, str) else k: redact_obj(v, adb) for k, v in val.items()}
+    if isinstance(val, list):
+        return [redact_obj(v, adb) for v in val]
+    if isinstance(val, tuple):
+        return [redact_obj(v, adb) for v in val]
+    return val
+
+
+def _parse_int(val: str | None) -> int | None:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def _parse_float(val: str | None) -> float | None:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        num = float(s)
+    except ValueError:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    idx = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = idx - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def parse_battery(dumpsys_text: str = "", sysfs_map: dict[str, str] | None = None) -> dict:
+    """Parse `dumpsys battery` and `/sys/class/power_supply/*` readings."""
+    sysfs = sysfs_map or {}
+    ds: dict[str, str] = {}
+    for line in dumpsys_text.splitlines():
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        ds[key.strip().lower()] = val.strip()
+
+    def _bool_ds(name: str) -> bool | None:
+        v = ds.get(name)
+        if v is None:
+            return None
+        low = v.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        return None
+
+    ac_powered = _bool_ds("ac powered")
+    usb_powered = _bool_ds("usb powered")
+    wireless_powered = _bool_ds("wireless powered")
+
+    supplies: dict[str, dict[str, Any]] = {}
+    prefix = "/sys/class/power_supply/"
+    for path, raw_val in sysfs.items():
+        if not path.startswith(prefix):
+            continue
+        rest = path[len(prefix):]
+        parts = rest.split("/", 1)
+        if len(parts) != 2:
+            continue
+        sup_name, attr = parts
+        entry = supplies.setdefault(sup_name, {"type": None, "online": None})
+        if attr == "type":
+            entry["type"] = raw_val.strip() or None
+        elif attr == "online":
+            entry["online"] = _parse_int(raw_val)
+
+    # Sysfs battery attributes preferred; fallback to dumpsys battery when missing
+    bat_base = "/sys/class/power_supply/battery/"
+    status = (sysfs.get(bat_base + "status") or "").strip() or None
+    if status is None:
+        ds_status = _parse_int(ds.get("status"))
+        if ds_status is not None:
+            status = _BATTERY_STATUS_INT.get(ds_status, str(ds_status))
+
+    voltage_uv = _parse_int(sysfs.get(bat_base + "voltage_now"))
+    if voltage_uv is None:
+        ds_mv = _parse_int(ds.get("voltage"))
+        if ds_mv is not None:
+            voltage_uv = ds_mv * 1000
+
+    current_ua = _parse_int(sysfs.get(bat_base + "current_now"))
+    charge_counter_uah = _parse_int(sysfs.get(bat_base + "charge_counter"))
+    if charge_counter_uah is None:
+        charge_counter_uah = _parse_int(ds.get("charge counter"))
+
+    temp_c: float | None = None
+    raw_temp = _parse_float(sysfs.get(bat_base + "temp"))
+    if raw_temp is not None:
+        temp_c = round(raw_temp / 10.0, 2)
+    else:
+        ds_temp = _parse_float(ds.get("temperature"))
+        if ds_temp is not None:
+            temp_c = round(ds_temp / 10.0, 2)
+
+    usb_online = _parse_int(sysfs.get("/sys/class/power_supply/usb/online"))
+    if usb_online is None:
+        for sup_name, info in supplies.items():
+            sup_type = (info.get("type") or "").upper()
+            if sup_type.startswith("USB") or sup_name.lower() == "usb":
+                if info.get("online") is not None:
+                    usb_online = info["online"]
+                    break
+    if usb_online is None and usb_powered is not None:
+        usb_online = 1 if usb_powered else 0
+
+    level_pct = _parse_int(ds.get("level"))
+    is_discharging = isinstance(status, str) and status.lower() == "discharging"
+    power_mw: float | None = None
+    if is_discharging and voltage_uv is not None and current_ua is not None:
+        power_mw = round(voltage_uv * abs(current_ua) / 1e9, 4)
+
+    any_external_online = any(
+        info.get("online") == 1
+        for sup_name, info in supplies.items()
+        if sup_name.lower() != "battery" and (info.get("type") or "").lower() != "battery"
+    )
+    unplugged_valid = bool(
+        usb_online == 0
+        and is_discharging
+        and ac_powered is not True
+        and wireless_powered is not True
+        and not any_external_online
+    )
+
+    return {
+        "status": status,
+        "level_pct": level_pct,
+        "voltage_uv": voltage_uv,
+        "current_ua": current_ua,
+        "charge_counter_uah": charge_counter_uah,
+        "temp_c": temp_c,
+        "usb_online": usb_online,
+        "ac_powered": ac_powered,
+        "usb_powered": usb_powered,
+        "wireless_powered": wireless_powered,
+        "supplies": supplies,
+        "power_mw": power_mw,
+        "unplugged_valid": unplugged_valid,
+    }
+
+
+def _sample_ts(sample: dict) -> float | None:
+    for key in ("timestamp", "ts", "ts_epoch"):
+        val = sample.get(key)
+        if isinstance(val, (int, float)) and math.isfinite(val):
+            return float(val)
+    return None
+
+
+def _battery_section(sample: dict) -> dict:
+    bat = sample.get("battery")
+    return bat if isinstance(bat, dict) else sample
+
+
+def compute_energy_delta(start: dict, end: dict) -> dict:
+    """Compute duration, charge delta, coulomb-counter net_mj, and power-based estimated_mj."""
+    t0 = _sample_ts(start)
+    t1 = _sample_ts(end)
+    duration_s = round(max(0.0, t1 - t0), 6) if (t0 is not None and t1 is not None) else None
+
+    b0 = _battery_section(start)
+    b1 = _battery_section(end)
+
+    c0 = b0.get("charge_counter_uah")
+    c1 = b1.get("charge_counter_uah")
+    delta_charge_uah: int | None = None
+    if isinstance(c0, (int, float)) and isinstance(c1, (int, float)):
+        delta_charge_uah = int(c1 - c0)
+
+    v_vals = [v for v in (b0.get("voltage_uv"), b1.get("voltage_uv")) if isinstance(v, (int, float))]
+    avg_v_uv = sum(v_vals) / len(v_vals) if v_vals else None
+
+    net_mj: float | None = None
+    if delta_charge_uah is not None and avg_v_uv is not None:
+        # 1 uAh * 1 uV = 3.6e-6 mJ; drained charge (c0 - c1) yields positive consumed energy.
+        drained_uah = -delta_charge_uah
+        net_mj = round(drained_uah * avg_v_uv * 3.6e-6, 4)
+
+    p_vals = [p for p in (b0.get("power_mw"), b1.get("power_mw")) if isinstance(p, (int, float))]
+    estimated_mj: float | None = None
+    if p_vals and duration_s is not None:
+        avg_power_mw = sum(p_vals) / len(p_vals)
+        estimated_mj = round(avg_power_mw * duration_s, 4)
+
+    return {
+        "duration_s": duration_s,
+        "delta_charge_uah": delta_charge_uah,
+        "net_mj": net_mj,
+        "estimated_mj": estimated_mj,
+    }
+
+
+def _classify_thermal_role(name: str, type_id: int | None) -> str:
+    if type_id == 2:
+        return "battery"
+    if type_id == 3:
+        return "skin"
+    if type_id in (0, 1, 9, 10):
+        return "soc"
+    if _BATTERY_NAME_RE.search(name):
+        return "battery"
+    if _SKIN_NAME_RE.search(name):
+        return "skin"
+    if _SOC_NAME_RE.search(name):
+        return "soc"
+    return "other"
+
+
+def parse_thermalservice(text: str) -> dict:
+    """Parse `dumpsys thermalservice`, preferring HAL temperatures over cached ones."""
+    status: int | None = None
+    hal_temps: dict[tuple[str, int], dict] = {}
+    cached_temps: dict[tuple[str, int], dict] = {}
+    cooling_devices: list[dict] = []
+    suspended_sensors: list[str] = []
+
+    section = "root"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Thermal Status:"):
+            status = _parse_int(line.split(":", 1)[1])
+            continue
+        if line.startswith("Cached temperatures:"):
+            section = "cached"
+            continue
+        if line.startswith("Current temperatures from HAL:"):
+            section = "hal"
+            continue
+        if line.startswith("Current cooling devices from HAL:"):
+            section = "cooling"
+            continue
+        if line.startswith("Temperature static thresholds") or line.startswith("HAL connection:"):
+            section = "other"
+            continue
+
+        m_temp = _TEMP_RE.search(line)
+        if m_temp and section in ("hal", "cached"):
+            raw_val, raw_type, name, raw_status = m_temp.groups()
+            name = name.strip()
+            t_id = int(raw_type)
+            t_status = int(raw_status)
+            val = _parse_float(raw_val)
+            if val is None or val < -50.0 or val > 200.0:
+                suspended_sensors.append(name)
+                continue
+            entry = {
+                "name": name,
+                "type_id": t_id,
+                "type": _THERMAL_TYPE_MAP.get(t_id, f"TYPE_{t_id}"),
+                "temp_c": round(val, 2),
+                "status": t_status,
+                "source": section,
+                "role": _classify_thermal_role(name, t_id),
+            }
+            target = hal_temps if section == "hal" else cached_temps
+            target[(name, t_id)] = entry
+            continue
+
+        m_cool = _COOLING_RE.search(line)
+        if m_cool:
+            raw_val, raw_type, name = m_cool.groups()
+            t_id = int(raw_type)
+            cooling_devices.append({
+                "name": name.strip(),
+                "type_id": t_id,
+                "type": _THERMAL_TYPE_MAP.get(t_id, f"TYPE_{t_id}"),
+                "value": int(raw_val),
+            })
+
+    merged: dict[tuple[str, int], dict] = {}
+    merged.update(cached_temps)
+    merged.update(hal_temps)  # HAL preferred over cached
+    zones = list(merged.values())
+
+    return {
+        "status": status,
+        "zones": zones,
+        "cooling_devices": cooling_devices,
+        "suspended_sensors": sorted(set(suspended_sensors)),
+    }
+
+
+def parse_thermal_zones(sysfs_map: dict[str, str]) -> list[dict]:
+    """Parse `/sys/class/thermal/thermal_zone*/{type,temp}` into normalized zone entries."""
+    prefix = "/sys/class/thermal/"
+    raw_zones: dict[str, dict[str, str]] = {}
+    for path, val in sysfs_map.items():
+        if not path.startswith(prefix):
+            continue
+        rest = path[len(prefix):]
+        parts = rest.split("/", 1)
+        if len(parts) != 2 or not parts[0].startswith("thermal_zone"):
+            continue
+        raw_zones.setdefault(parts[0], {})[parts[1]] = val
+
+    out: list[dict] = []
+    for zone_dir in sorted(raw_zones):
+        attrs = raw_zones[zone_dir]
+        name = (attrs.get("type") or zone_dir).strip()
+        raw_temp = _parse_float(attrs.get("temp"))
+        if raw_temp is None:
+            continue
+        temp_c = raw_temp / 1000.0 if abs(raw_temp) > 200.0 else raw_temp
+        if temp_c < -50.0 or temp_c > 200.0:
+            continue
+        out.append({
+            "name": name,
+            "zone": zone_dir,
+            "temp_c": round(temp_c, 2),
+            "source": "sysfs",
+            "role": _classify_thermal_role(name, None),
+        })
+    return out
+
+
+def _combine_thermals(
+    thermalservice_text: str,
+    sysfs_map: dict[str, str],
+    battery_temp_c: float | None = None,
+) -> dict:
+    ts = parse_thermalservice(thermalservice_text) if thermalservice_text else {
+        "status": None,
+        "zones": [],
+        "cooling_devices": [],
+        "suspended_sensors": [],
+    }
+    sysfs_zones = parse_thermal_zones(sysfs_map)
+
+    all_zones = list(ts["zones"])
+    seen_names = {z["name"].casefold() for z in all_zones}
+    for sz in sysfs_zones:
+        if sz["name"].casefold() not in seen_names:
+            all_zones.append(sz)
+
+    soc_temps = [z["temp_c"] for z in all_zones if z["role"] == "soc"]
+    bat_temps = [z["temp_c"] for z in all_zones if z["role"] == "battery"]
+    skin_temps = [z["temp_c"] for z in all_zones if z["role"] == "skin"]
+
+    max_soc_c = max(soc_temps) if soc_temps else None
+    battery_c = bat_temps[0] if bat_temps else battery_temp_c
+    skin_c = max(skin_temps) if skin_temps else None
+
+    return {
+        "status": ts["status"],
+        "max_soc_c": max_soc_c,
+        "battery_c": battery_c,
+        "skin_c": skin_c,
+        "zones": all_zones,
+        "cooling_devices": ts["cooling_devices"],
+        "suspended_sensors": ts["suspended_sensors"],
+    }
+
+
+def parse_surfaceflinger_latency(text: str) -> dict:
+    """Parse `dumpsys SurfaceFlinger --latency [layer]` output."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "readable": False,
+            "refresh_period_ns": None,
+            "refresh_hz": None,
+            "frame_count": 0,
+            "missed_frames": 0,
+            "fps_avg": None,
+            "frame_time_p50_ms": None,
+            "frame_time_p95_ms": None,
+            "frame_time_p99_ms": None,
+        }
+
+    refresh_period_ns = _parse_int(lines[0])
+    if refresh_period_ns is None or refresh_period_ns <= 0:
+        return {
+            "readable": False,
+            "refresh_period_ns": None,
+            "refresh_hz": None,
+            "frame_count": 0,
+            "missed_frames": 0,
+            "fps_avg": None,
+            "frame_time_p50_ms": None,
+            "frame_time_p95_ms": None,
+            "frame_time_p99_ms": None,
+        }
+
+    frames: list[tuple[int, int, int]] = []
+    for ln in lines[1:]:
+        parts = ln.split()
+        if len(parts) != 3:
+            continue
+        desired = _parse_int(parts[0])
+        actual = _parse_int(parts[1])
+        ready = _parse_int(parts[2])
+        if desired is None or actual is None or ready is None:
+            continue
+        if actual <= 0 or actual >= _INT64_SENTINEL:
+            continue
+        frames.append((desired, actual, ready))
+
+    missed = 0
+    deltas_ms: list[float] = []
+    for idx, (desired, actual, _ready) in enumerate(frames):
+        if desired > 0 and (actual - desired) > (refresh_period_ns * 0.5):
+            missed += 1
+        elif idx > 0:
+            delta_ns = actual - frames[idx - 1][1]
+            if delta_ns > (refresh_period_ns * 1.5):
+                missed += 1
+        if idx > 0:
+            delta_ns = actual - frames[idx - 1][1]
+            if delta_ns > 0:
+                deltas_ms.append(delta_ns / 1e6)
+
+    fps_avg: float | None = None
+    if len(frames) >= 2:
+        span_ns = frames[-1][1] - frames[0][1]
+        if span_ns > 0:
+            fps_avg = round((len(frames) - 1) * 1e9 / span_ns, 2)
+
+    deltas_sorted = sorted(deltas_ms)
+    return {
+        "readable": True,
+        "refresh_period_ns": refresh_period_ns,
+        "refresh_hz": round(1e9 / refresh_period_ns, 2),
+        "frame_count": len(frames),
+        "missed_frames": missed,
+        "fps_avg": fps_avg,
+        "frame_time_p50_ms": round(p, 3) if (p := _percentile(deltas_sorted, 50)) is not None else None,
+        "frame_time_p95_ms": round(p, 3) if (p := _percentile(deltas_sorted, 95)) is not None else None,
+        "frame_time_p99_ms": round(p, 3) if (p := _percentile(deltas_sorted, 99)) is not None else None,
+    }
+
+
+def parse_gfxinfo_framestats(text: str, refresh_period_ns: int | None = None) -> dict:
+    """Parse `dumpsys gfxinfo <pkg> framestats` summary percentiles + PROFILEDATA CSV."""
+    total_frames = _parse_int(m.group(1)) if (m := re.search(r"Total frames rendered:\s*(\d+)", text)) else None
+    janky_frames = None
+    jank_pct = None
+    m_jank = re.search(r"Janky frames:\s*(\d+)\s*\(([\d.]+)%\)", text)
+    if m_jank:
+        janky_frames = int(m_jank.group(1))
+        jank_pct = float(m_jank.group(2))
+
+    summary_pcts: dict[str, float | None] = {}
+    for pct_label, key in (("50th", "p50_ms"), ("90th", "p90_ms"), ("95th", "p95_ms"), ("99th", "p99_ms")):
+        m_p = re.search(rf"^\s*{pct_label}\s+percentile:\s*([\d.]+)\s*ms", text, re.M)
+        summary_pcts[key] = float(m_p.group(1)) if m_p else None
+
+    frame_budget_ms = (refresh_period_ns / 1e6) if (refresh_period_ns and refresh_period_ns > 0) else (1000.0 / 60.0)
+
+    durations_ms: list[float] = []
+    lines = text.splitlines()
+    in_csv = False
+    col_idx: dict[str, int] = {}
+
+    for raw in lines:
+        line = raw.strip()
+        if line == "---PROFILEDATA---":
+            if not in_csv:
+                in_csv = True
+                col_idx = {}
+                continue
+            break
+        if not in_csv or not line:
+            continue
+        cols = [c.strip() for c in line.rstrip(",").split(",")]
+        if not col_idx:
+            if "IntendedVsync" in cols and "FrameCompleted" in cols:
+                col_idx = {name: i for i, name in enumerate(cols)}
+                continue
+            # Fallback if header is absent
+            col_idx = {"Flags": 0, "IntendedVsync": 1, "FrameCompleted": 13}
+
+        idx_intended = col_idx.get("IntendedVsync")
+        idx_completed = col_idx.get("FrameCompleted")
+        if idx_intended is None or idx_completed is None:
+            continue
+        if max(idx_intended, idx_completed) >= len(cols):
+            continue
+        intended = _parse_int(cols[idx_intended])
+        completed = _parse_int(cols[idx_completed])
+        if intended is None or completed is None:
+            continue
+        if intended <= 0 or completed <= 0 or completed >= _INT64_SENTINEL or completed < intended:
+            continue
+        durations_ms.append((completed - intended) / 1e6)
+
+    sorted_d = sorted(durations_ms)
+    csv_jank = sum(1 for d in durations_ms if d > frame_budget_ms)
+    csv_total = len(durations_ms)
+    csv_jank_pct = round((csv_jank / csv_total) * 100.0, 2) if csv_total > 0 else None
+
+    return {
+        "summary": {
+            "total_frames": total_frames,
+            "janky_frames": janky_frames,
+            "jank_pct": jank_pct,
+            **summary_pcts,
+        },
+        "profiledata": {
+            "total_frames": csv_total,
+            "janky_frames": csv_jank,
+            "jank_pct": csv_jank_pct,
+            "frame_budget_ms": round(frame_budget_ms, 3),
+            "p50_ms": round(p, 3) if (p := _percentile(sorted_d, 50)) is not None else None,
+            "p90_ms": round(p, 3) if (p := _percentile(sorted_d, 90)) is not None else None,
+            "p95_ms": round(p, 3) if (p := _percentile(sorted_d, 95)) is not None else None,
+            "p99_ms": round(p, 3) if (p := _percentile(sorted_d, 99)) is not None else None,
+        },
+    }
+
+
+def parse_devfreq(sysfs_map: dict[str, str]) -> dict:
+    """Parse `/sys/class/devfreq/*/{cur_freq,max_freq,min_freq}`."""
+    prefix = "/sys/class/devfreq/"
+    devices: dict[str, dict[str, Any]] = {}
+    for path, raw_val in sysfs_map.items():
+        if not path.startswith(prefix):
+            continue
+        rest = path[len(prefix):]
+        parts = rest.split("/", 1)
+        if len(parts) != 2:
+            continue
+        dev_name, attr = parts
+        if attr not in ("cur_freq", "max_freq", "min_freq"):
+            continue
+        val = _parse_int(raw_val)
+        if val is None:
+            continue
+        entry = devices.setdefault(
+            dev_name,
+            {
+                "name": dev_name,
+                "is_gpu": bool(_GPU_DEVFREQ_RE.search(dev_name)),
+                "cur_freq": None,
+                "max_freq": None,
+                "min_freq": None,
+            },
+        )
+        entry[attr] = val
+
+    entries = [devices[k] for k in sorted(devices)]
+    gpu_entries = [e for e in entries if e["is_gpu"]]
+    primary = gpu_entries[0] if gpu_entries else None
+    gpu_summary: dict[str, Any] | None = None
+    if primary is not None:
+        cur_f = primary.get("cur_freq")
+        max_f = primary.get("max_freq")
+        min_f = primary.get("min_freq")
+        gpu_summary = {
+            "device": primary["name"],
+            "cur_freq": cur_f,
+            "max_freq": max_f,
+            "min_freq": min_f,
+            "cur_mhz": round(cur_f / 1e6, 2) if cur_f is not None else None,
+            "max_mhz": round(max_f / 1e6, 2) if max_f is not None else None,
+            "at_max": bool(cur_f is not None and max_f is not None and max_f > 0 and cur_f >= max_f),
+        }
+    return {"devices": entries, "gpu": gpu_summary}
+
+
+def parse_loadavg(text: str) -> dict:
+    """Parse `/proc/loadavg`."""
+    parts = text.strip().split()
+    if len(parts) < 4:
+        return {"load_1m": None, "load_5m": None, "load_15m": None, "running_threads": None, "total_threads": None}
+    running = None
+    total = None
+    if "/" in parts[3]:
+        r_s, t_s = parts[3].split("/", 1)
+        running = _parse_int(r_s)
+        total = _parse_int(t_s)
+    return {
+        "load_1m": _parse_float(parts[0]),
+        "load_5m": _parse_float(parts[1]),
+        "load_15m": _parse_float(parts[2]),
+        "running_threads": running,
+        "total_threads": total,
+    }
+
+
+def parse_meminfo(text: str) -> dict:
+    """Parse `/proc/meminfo` (values reported in kB and MB)."""
+    fields: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        num_str = rest.strip().split()[0] if rest.strip() else ""
+        val = _parse_int(num_str)
+        if val is not None:
+            fields[key.strip()] = val
+
+    total_kb = fields.get("MemTotal")
+    free_kb = fields.get("MemFree")
+    avail_kb = fields.get("MemAvailable")
+    used_mb = round((total_kb - avail_kb) / 1024.0, 2) if (total_kb is not None and avail_kb is not None) else None
+    return {
+        "mem_total_kb": total_kb,
+        "mem_free_kb": free_kb,
+        "mem_available_kb": avail_kb,
+        "buffers_kb": fields.get("Buffers"),
+        "cached_kb": fields.get("Cached"),
+        "swap_total_kb": fields.get("SwapTotal"),
+        "swap_free_kb": fields.get("SwapFree"),
+        "mem_used_mb": used_mb,
+    }
+
+
+_SYSFS_PROC_PROBE = (
+    'for f in /sys/class/power_supply/battery/current_now '
+    '/sys/class/power_supply/battery/voltage_now '
+    '/sys/class/power_supply/battery/charge_counter '
+    '/sys/class/power_supply/battery/status '
+    '/sys/class/power_supply/battery/temp '
+    '/sys/class/power_supply/usb/online; do '
+    '[ -r "$f" ] && echo "FILE:$f=$(head -n 1 "$f" 2>/dev/null)"; done; '
+    'for d in /sys/class/power_supply/*; do [ -d "$d" ] || continue; '
+    'for k in type online; do [ -r "$d/$k" ] && echo "FILE:$d/$k=$(head -n 1 "$d/$k" 2>/dev/null)"; done; done; '
+    'for d in /sys/class/thermal/thermal_zone*; do [ -d "$d" ] || continue; '
+    'for k in type temp; do [ -r "$d/$k" ] && echo "FILE:$d/$k=$(head -n 1 "$d/$k" 2>/dev/null)"; done; done; '
+    'for d in /sys/class/devfreq/*; do [ -d "$d" ] || continue; '
+    'for k in cur_freq max_freq min_freq; do [ -r "$d/$k" ] && echo "FILE:$d/$k=$(head -n 1 "$d/$k" 2>/dev/null)"; done; done; '
+    'echo "===LOADAVG==="; [ -r /proc/loadavg ] && cat /proc/loadavg 2>/dev/null; '
+    'echo "===MEMINFO==="; [ -r /proc/meminfo ] && head -n 20 /proc/meminfo 2>/dev/null'
+)
+
+
+def _parse_probe_output(text: str) -> tuple[dict[str, str], str, str]:
+    sysfs_map: dict[str, str] = {}
+    loadavg_lines: list[str] = []
+    meminfo_lines: list[str] = []
+    section = "sysfs"
+    for line in text.splitlines():
+        if line == "===LOADAVG===":
+            section = "loadavg"
+            continue
+        if line == "===MEMINFO===":
+            section = "meminfo"
+            continue
+        if section == "sysfs" and line.startswith("FILE:") and "=" in line:
+            path, val = line[5:].split("=", 1)
+            sysfs_map[path] = val
+        elif section == "loadavg":
+            loadavg_lines.append(line)
+        elif section == "meminfo":
+            meminfo_lines.append(line)
+    return sysfs_map, "\n".join(loadavg_lines), "\n".join(meminfo_lines)
+
+
+def _safe_shell(adb: Any, *args: str, timeout: float = 15) -> str:
+    try:
+        return adb.shell(*args, timeout=timeout)
+    except Exception:
+        return ""
+
+
+def collect_vitals(adb: Any, *, package: str | None = None, surface_layer: str | None = None) -> dict:
+    """Collect an unrooted ADB telemetry snapshot (battery, thermals, frames, GPU freq, load/mem)."""
+    now = time.time()
+    iso_time = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc).isoformat(timespec="seconds")
+
+    dumpsys_bat = _safe_shell(adb, "dumpsys", "battery")
+    dumpsys_therm = _safe_shell(adb, "dumpsys", "thermalservice")
+    probe_raw = _safe_shell(adb, _SYSFS_PROC_PROBE + "; true")
+    sysfs_map, loadavg_raw, meminfo_raw = _parse_probe_output(probe_raw)
+
+    sf_args: list[str] = ["dumpsys", "SurfaceFlinger", "--latency"]
+    if surface_layer:
+        sf_args.append(shlex.quote(surface_layer))
+    sf_raw = _safe_shell(adb, *sf_args)
+
+    battery = parse_battery(dumpsys_bat, sysfs_map)
+    thermals = _combine_thermals(dumpsys_therm, sysfs_map, battery_temp_c=battery.get("temp_c"))
+    surfaceflinger = parse_surfaceflinger_latency(sf_raw)
+
+    gfxinfo = None
+    if package:
+        if _SHELL_META_RE.search(package):
+            raise VitalsError(f"invalid package name: {redact_text(package, adb)}")
+        gfx_raw = _safe_shell(adb, "dumpsys", "gfxinfo", package, "framestats")
+        if gfx_raw:
+            gfxinfo = parse_gfxinfo_framestats(gfx_raw, refresh_period_ns=surfaceflinger.get("refresh_period_ns"))
+
+    devfreq = parse_devfreq(sysfs_map)
+    loadavg = parse_loadavg(loadavg_raw)
+    meminfo = parse_meminfo(meminfo_raw)
+
+    record = {
+        "timestamp": now,
+        "iso_time": iso_time,
+        "package": package,
+        "surface_layer": surface_layer,
+        "battery": battery,
+        "thermals": thermals,
+        "frames": {
+            "surfaceflinger": surfaceflinger,
+            "gfxinfo": gfxinfo,
+        },
+        "gpu_freq": devfreq["gpu"],
+        "devfreq": devfreq["devices"],
+        "loadavg": loadavg,
+        "meminfo": meminfo,
+    }
+    return redact_obj(record, adb)
+
+
+def wait_for_cool(
+    adb: Any,
+    *,
+    max_soc_c: float | None,
+    max_battery_c: float | None = 38.0,
+    timeout_s: float = 300.0,
+    poll_interval_s: float = 5.0,
+    log_path: str | Path | None = None,
+    collector: Callable[[Any], dict] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    time_fn: Callable[[], float] | None = None,
+) -> dict:
+    """Fail-closed thermal cooldown gate. Raises VitalsGateError(exit_code=2) on timeout/unreadable sensors."""
+    collect = collector or collect_vitals
+    sleep = sleep_fn or time.sleep
+    now_fn = time_fn or time.monotonic
+
+    t_start = now_fn()
+    polls = 0
+    while True:
+        sample = collect(adb)
+        polls += 1
+        if log_path is not None:
+            append_jsonl(log_path, sample, adb=adb)
+
+        thermals = sample.get("thermals") if isinstance(sample.get("thermals"), dict) else {}
+        soc_c = thermals.get("max_soc_c")
+        bat_c = thermals.get("battery_c")
+        if bat_c is None and isinstance(sample.get("battery"), dict):
+            bat_c = sample["battery"].get("temp_c")
+
+        if max_soc_c is not None and soc_c is None:
+            raise VitalsGateError("SoC thermal sensor unreadable; failing cooldown gate", exit_code=2)
+        if max_battery_c is not None and bat_c is None:
+            raise VitalsGateError("battery thermal sensor unreadable; failing cooldown gate", exit_code=2)
+
+        soc_ok = max_soc_c is None or (soc_c is not None and soc_c <= max_soc_c)
+        bat_ok = max_battery_c is None or (bat_c is not None and bat_c <= max_battery_c)
+        if soc_ok and bat_ok:
+            return {
+                "ok": True,
+                "polls": polls,
+                "waited_s": round(max(0.0, now_fn() - t_start), 3),
+                "max_soc_c": soc_c,
+                "battery_c": bat_c,
+                "sample": sample,
+            }
+
+        elapsed = now_fn() - t_start
+        remaining = timeout_s - elapsed
+        if remaining <= 0:
+            raise VitalsGateError(
+                f"thermal cooldown timed out after {timeout_s}s "
+                f"(soc={soc_c}C max={max_soc_c}C, bat={bat_c}C max={max_battery_c}C)",
+                exit_code=2,
+            )
+        sleep(min(max(0.0, poll_interval_s), remaining))
+
+
+def check_unplugged(sample: dict) -> dict:
+    """Fail-closed check requiring USB offline and battery discharging (exit code 4)."""
+    bat = _battery_section(sample)
+    valid = bool(bat.get("unplugged_valid"))
+    usb_online = bat.get("usb_online")
+    status = bat.get("status")
+    if not valid:
+        raise VitalsGateError(
+            f"device is not unplugged and discharging (usb_online={usb_online}, status={status!r})",
+            exit_code=4,
+        )
+    return {"ok": True, "usb_online": usb_online, "status": status}
+
+
+class BrightnessGuard:
+    """Context manager saving/restoring Android `screen_brightness` and `screen_brightness_mode`."""
+
+    def __init__(self, adb: Any, target_level: int | None = None) -> None:
+        self.adb = adb
+        if target_level is not None:
+            lvl = int(target_level)
+            if lvl < 0 or lvl > 255:
+                raise ValueError(f"brightness level must be in 0..255, got {target_level}")
+            self.target_level: int | None = lvl
+        else:
+            self.target_level = None
+        self.original_level: str | None = None
+        self.original_mode: str | None = None
+        self._modified = False
+
+    def __enter__(self) -> "BrightnessGuard":
+        lvl = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness").strip()
+        mode = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness_mode").strip()
+        self.original_level = lvl if lvl and lvl != "null" else None
+        self.original_mode = mode if mode and mode != "null" else None
+
+        if self.target_level is not None:
+            self.adb.shell("settings", "put", "system", "screen_brightness_mode", "0")
+            self.adb.shell("settings", "put", "system", "screen_brightness", str(self.target_level))
+            self._modified = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if not self._modified:
+            return False
+        try:
+            if self.original_mode is not None:
+                try:
+                    self.adb.shell("settings", "put", "system", "screen_brightness_mode", self.original_mode)
+                except Exception:
+                    pass
+            if self.original_level is not None:
+                try:
+                    self.adb.shell("settings", "put", "system", "screen_brightness", self.original_level)
+                except Exception:
+                    pass
+        finally:
+            self._modified = False
+        return False
+
+
+def _parse_taskset_mask(mask: str) -> str:
+    """Validate and normalize an affinity mask into Android toybox hex without `0x`."""
+    if not isinstance(mask, str):
+        raise ValueError("taskset mask must be a string")
+    raw = mask.strip()
+    if not raw or _SHELL_META_RE.search(raw):
+        raise ValueError(f"unsafe or empty taskset mask: {mask!r}")
+
+    if _HEX_MASK_RE.match(raw):
+        val = int(raw, 16)
+        if val <= 0:
+            raise ValueError("taskset mask must select at least one CPU")
+        return f"{val:x}"
+
+    if _HEX_LETTERS_RE.match(raw):
+        val = int(raw, 16)
+        if val <= 0:
+            raise ValueError("taskset mask must select at least one CPU")
+        return f"{val:x}"
+
+    if _CPU_LIST_RE.match(raw):
+        bitmask = 0
+        for part in raw.split(","):
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+                if lo > hi or hi > 127:
+                    raise ValueError(f"invalid CPU range in taskset mask: {part!r}")
+                for cpu in range(lo, hi + 1):
+                    bitmask |= 1 << cpu
+            else:
+                cpu = int(part)
+                if cpu > 127:
+                    raise ValueError(f"CPU index out of range in taskset mask: {part!r}")
+                bitmask |= 1 << cpu
+        if bitmask <= 0:
+            raise ValueError("taskset mask must select at least one CPU")
+        return f"{bitmask:x}"
+
+    raise ValueError(f"invalid taskset mask {mask!r}; expected '0-6' CPU list or '0x7f' hex mask")
+
+
+def wrap_taskset(cmd: Sequence[str] | str, mask: str) -> list[str]:
+    """Validate affinity mask (`0-6` or `0x7f`) and wrap command in `['taskset', hex_mask, ...]`."""
+    hex_mask = _parse_taskset_mask(mask)
+    if isinstance(cmd, str):
+        if not cmd.strip() or _SHELL_META_RE.search(cmd):
+            raise ValueError("command string contains unsafe shell metacharacters or is empty")
+        parts = shlex.split(cmd)
+    else:
+        parts = [str(c) for c in cmd]
+    if not parts:
+        raise ValueError("command must not be empty")
+    for tok in parts:
+        if not tok or "\n" in tok or "\r" in tok or "\x00" in tok:
+            raise ValueError("command argument contains invalid control characters")
+    return ["taskset", hex_mask, *parts]
+
+
+def append_jsonl(path: str | Path, record: dict, *, adb: Any = None) -> Path:
+    """Redact and append one JSON line to `path`."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    clean = redact_obj(record, adb)
+    line = json.dumps(clean, separators=(",", ":")) + "\n"
+    with dest.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    return dest
+
+
+def _stats(values: list[float]) -> dict[str, float | None]:
+    if not values:
+        return {"min": None, "max": None, "avg": None}
+    return {
+        "min": round(min(values), 4),
+        "max": round(max(values), 4),
+        "avg": round(sum(values) / len(values), 4),
+    }
+
+
+def summarize_vitals(samples: Sequence[dict]) -> dict:
+    """Summarize a sequence of vitals samples."""
+    items = list(samples)
+    if not items:
+        return {
+            "sample_count": 0,
+            "duration_s": 0.0,
+            "unplugged_all_valid": False,
+            "energy": None,
+            "power_mw": _stats([]),
+            "thermals": {
+                "max_soc_c": _stats([]),
+                "battery_c": _stats([]),
+                "skin_c": _stats([]),
+            },
+            "gpu_freq_hz": _stats([]),
+        }
+
+    energy = compute_energy_delta(items[0], items[-1]) if len(items) >= 2 else compute_energy_delta(items[0], items[0])
+    powers = [
+        float(p)
+        for s in items
+        if isinstance((p := _battery_section(s).get("power_mw")), (int, float))
+    ]
+    if len(items) >= 2 and powers and energy.get("duration_s") is not None:
+        energy["estimated_mj"] = round((sum(powers) / len(powers)) * energy["duration_s"], 4)
+
+    soc_vals = [
+        float(v) for s in items
+        if isinstance(s.get("thermals"), dict)
+        and isinstance((v := s["thermals"].get("max_soc_c")), (int, float))
+    ]
+    bat_vals = [
+        float(v) for s in items
+        if isinstance(s.get("thermals"), dict)
+        and isinstance((v := s["thermals"].get("battery_c")), (int, float))
+    ]
+    skin_vals = [
+        float(v) for s in items
+        if isinstance(s.get("thermals"), dict)
+        and isinstance((v := s["thermals"].get("skin_c")), (int, float))
+    ]
+    gpu_vals = [
+        float(v) for s in items
+        if isinstance(s.get("gpu_freq"), dict)
+        and isinstance((v := s["gpu_freq"].get("cur_freq")), (int, float))
+    ]
+
+    unplugged_all_valid = all(bool(_battery_section(s).get("unplugged_valid")) for s in items)
+    return {
+        "sample_count": len(items),
+        "duration_s": energy.get("duration_s") or 0.0,
+        "unplugged_all_valid": unplugged_all_valid,
+        "energy": energy,
+        "power_mw": _stats(powers),
+        "thermals": {
+            "max_soc_c": _stats(soc_vals),
+            "battery_c": _stats(bat_vals),
+            "skin_c": _stats(skin_vals),
+        },
+        "gpu_freq_hz": _stats(gpu_vals),
+        "latest_frames": items[-1].get("frames"),
+    }
+
+
+def attach_to_run_json(
+    run_dir: str | Path,
+    *,
+    vitals: dict | None = None,
+    faults: dict | None = None,
+    adb: Any = None,
+) -> Path:
+    """Atomically attach `vitals` and/or `faults` payloads to `<run_dir>/run.json`."""
+    run_path = Path(run_dir) / "run.json"
+    if not run_path.is_file():
+        raise FileNotFoundError(f"run.json not found in {run_dir}")
+    doc = json.loads(run_path.read_text(encoding="utf-8"))
+    if vitals is not None:
+        doc["vitals"] = redact_obj(vitals, adb)
+    if faults is not None:
+        doc["faults"] = redact_obj(faults, adb)
+    tmp = run_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, run_path)
+    return run_path
+
+
+def check_live_busy_processes(adb: Any, patterns: Sequence[str] = DEFAULT_BUSY_PROCESSES) -> list[str]:
+    """Lightweight check for competing heavy workloads on device via `ps`."""
+    out = _safe_shell(adb, "ps", "-A", "-o", "NAME")
+    if not out:
+        out = _safe_shell(adb, "ps", "-A")
+    if not out:
+        return []
+    targets = {p.casefold() for p in patterns}
+    found: list[str] = []
+    for line in out.splitlines():
+        tokens = line.strip().split()
+        if not tokens:
+            continue
+        proc = tokens[-1].rsplit("/", 1)[-1].casefold()
+        if proc in targets and proc not in found:
+            found.append(proc)
+    return found
+
+
+def _format_vitals_human(sample: dict) -> str:
+    bat = sample.get("battery") or {}
+    th = sample.get("thermals") or {}
+    gpu = sample.get("gpu_freq") or {}
+    sf = (sample.get("frames") or {}).get("surfaceflinger") or {}
+    parts = [
+        f"bat={bat.get('status') or '?'} {bat.get('level_pct')}%",
+        f"power={bat.get('power_mw')}mW",
+        f"usb={bat.get('usb_online')}",
+        f"soc={th.get('max_soc_c')}C",
+        f"bat_t={th.get('battery_c')}C",
+        f"skin={th.get('skin_c')}C",
+    ]
+    if gpu:
+        parts.append(f"gpu={gpu.get('cur_mhz')}MHz")
+    if sf.get("fps_avg") is not None:
+        parts.append(f"fps={sf.get('fps_avg')} missed={sf.get('missed_frames')}")
+    return " | ".join(parts)
+
+
+def _add_optional_flag(parser: argparse.ArgumentParser, *opts: str, **kwargs: Any) -> None:
+    if any(opt in parser._option_string_actions for opt in opts):
+        return
+    parser.add_argument(*opts, **kwargs)
+
+
+def register_vitals_cli(sub: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> None:
+    vit = sub.add_parser("vitals", help="collect unrooted thermal, power, and frame vitals", parents=[device_parent])
+    vit.add_argument("--package", help="target Android package for gfxinfo framestats")
+    vit.add_argument("--surface-layer", help="SurfaceFlinger layer name for --latency")
+    vit.add_argument("--watch", type=float, metavar="SEC", help="continuously sample every SEC seconds")
+    vit.add_argument("--wait-cool", type=float, metavar="TEMPC", help="wait until max_soc_c <= TEMPC")
+    vit.add_argument("--max-bat", type=float, default=38.0, metavar="TEMPC", help="max battery temp C during cooldown")
+    vit.add_argument("--cool-timeout", type=float, default=300.0, metavar="SEC", help="cooldown timeout seconds")
+    vit.add_argument("--poll-interval", type=float, default=5.0, metavar="SEC", help="cooldown poll interval seconds")
+    vit.add_argument("--require-unplugged", action="store_true", help="fail (exit 4) unless USB offline & discharging")
+    vit.add_argument("--log", metavar="PATH.jsonl", help="append redacted JSONL samples")
+    _add_optional_flag(vit, "--json", action="store_true", help="emit JSON output")
+
+
+def register_bench_cli(sub: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> None:
+    bnc = sub.add_parser("bench", help="run a device command gated by thermal, power, and fault checks",
+                         parents=[device_parent])
+    bnc.add_argument("--package", help="target Android package for gfxinfo framestats")
+    bnc.add_argument("--wait-cool", type=float, metavar="TEMPC", help="wait until max_soc_c <= TEMPC before running")
+    bnc.add_argument("--max-bat", type=float, default=38.0, metavar="TEMPC", help="max battery temp C during cooldown")
+    bnc.add_argument("--cool-timeout", type=float, default=300.0, metavar="SEC", help="cooldown timeout seconds")
+    bnc.add_argument("--require-unplugged", action="store_true", help="fail (exit 4) unless USB offline & discharging")
+    bnc.add_argument("--taskset", metavar="MASK", help="pin device command with CPU affinity mask (0-6 or 0x7f)")
+    bnc.add_argument("--brightness", type=int, metavar="LEVEL", help="lock screen_brightness (0-255) during run")
+    bnc.add_argument("--sample-interval", type=float, default=0.0, metavar="SEC",
+                     help="background vitals polling interval while command runs")
+    bnc.add_argument("--no-preflight-faults", action="store_true", help="skip preflight GPU wedge & fault diff checks")
+    bnc.add_argument("--log", metavar="PATH.jsonl", help="append redacted JSONL vitals samples")
+    bnc.add_argument("--run-dir", metavar="PATH", help="attach vitals & faults summary to <PATH>/run.json")
+    _add_optional_flag(bnc, "--no-lock", action="store_true", help="skip optional device lock acquisition")
+    _add_optional_flag(bnc, "--json", action="store_true", help="emit JSON output")
+    bnc.add_argument("bench_cmd", nargs=argparse.REMAINDER, help="command to execute on device (prefix with --)")
+
+
+def handle_vitals_cli(adb: Any, args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if getattr(args, "wait_cool", None) is not None:
+            cool_res = wait_for_cool(
+                adb,
+                max_soc_c=args.wait_cool,
+                max_battery_c=args.max_bat,
+                timeout_s=args.cool_timeout,
+                poll_interval_s=args.poll_interval,
+                log_path=args.log,
+                collector=lambda a: collect_vitals(a, package=args.package, surface_layer=args.surface_layer),
+            )
+            sample = cool_res["sample"]
+        else:
+            sample = collect_vitals(adb, package=args.package, surface_layer=args.surface_layer)
+            if args.log:
+                append_jsonl(args.log, sample, adb=adb)
+
+        if getattr(args, "require_unplugged", False):
+            check_unplugged(sample)
+
+        if getattr(args, "watch", None) is not None:
+            interval = max(0.1, float(args.watch))
+            while True:
+                if as_json:
+                    print(json.dumps(sample), flush=True)
+                else:
+                    print(_format_vitals_human(sample), flush=True)
+                time.sleep(interval)
+                sample = collect_vitals(adb, package=args.package, surface_layer=args.surface_layer)
+                if args.log:
+                    append_jsonl(args.log, sample, adb=adb)
+                if getattr(args, "require_unplugged", False):
+                    check_unplugged(sample)
+        else:
+            if as_json:
+                print(json.dumps(sample, indent=2))
+            else:
+                print(_format_vitals_human(sample))
+            return 0
+    except KeyboardInterrupt:
+        return 0
+    except VitalsGateError as exc:
+        msg = redact_text(str(exc), adb)
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg, "exit_code": exc.exit_code}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return exc.exit_code
+    except VitalsError as exc:
+        msg = redact_text(str(exc), adb)
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+
+def _run_bench_body(adb: Any, args: argparse.Namespace, cmd: list[str]) -> tuple[int, dict]:
+    from .faults import capture_fault_snapshot, check_stuck_gpu, diff_fault_snapshots
+
+    busy = check_live_busy_processes(adb)
+    if busy:
+        raise VitalsGateError(f"busy device processes active: {', '.join(busy)}", exit_code=4)
+
+    if getattr(args, "wait_cool", None) is not None:
+        wait_for_cool(
+            adb,
+            max_soc_c=args.wait_cool,
+            max_battery_c=args.max_bat,
+            timeout_s=args.cool_timeout,
+            log_path=args.log,
+            collector=lambda a: collect_vitals(a, package=args.package),
+        )
+
+    samples: list[dict] = []
+    start_sample = collect_vitals(adb, package=args.package)
+    samples.append(start_sample)
+    if args.log:
+        append_jsonl(args.log, start_sample, adb=adb)
+
+    if getattr(args, "require_unplugged", False):
+        check_unplugged(start_sample)
+
+    before_faults = None
+    gpu_preflight = None
+    if not getattr(args, "no_preflight_faults", False):
+        gpu_preflight = check_stuck_gpu(adb)
+        if gpu_preflight.get("wedged"):
+            raise VitalsGateError(
+                f"GPU preflight wedge detected: {', '.join(gpu_preflight.get('reasons', []))}",
+                exit_code=3,
+            )
+        before_faults = capture_fault_snapshot(adb)
+
+    stop_evt = threading.Event()
+    sample_lock = threading.Lock()
+    interval = float(getattr(args, "sample_interval", 0.0) or 0.0)
+
+    def _sampler() -> None:
+        while not stop_evt.wait(interval):
+            try:
+                s = collect_vitals(adb, package=args.package)
+                with sample_lock:
+                    samples.append(s)
+                if args.log:
+                    append_jsonl(args.log, s, adb=adb)
+            except Exception:
+                pass
+
+    sampler_thread: threading.Thread | None = None
+    cmd_error: str | None = None
+    cmd_stdout = ""
+    cmd_ok = True
+
+    brightness = getattr(args, "brightness", None)
+    guard_ctx = BrightnessGuard(adb, target_level=brightness)
+    with guard_ctx:
+        if interval > 0:
+            sampler_thread = threading.Thread(target=_sampler, daemon=True)
+            sampler_thread.start()
+        try:
+            cmd_stdout = adb.shell(*cmd, timeout=max(60.0, float(getattr(args, "cool_timeout", 300.0))))
+        except Exception as exc:
+            cmd_ok = False
+            cmd_error = redact_text(str(exc), adb)
+        finally:
+            stop_evt.set()
+            if sampler_thread is not None:
+                sampler_thread.join(timeout=2.0)
+
+    end_sample = collect_vitals(adb, package=args.package)
+    with sample_lock:
+        samples.append(end_sample)
+    if args.log:
+        append_jsonl(args.log, end_sample, adb=adb)
+
+    summary = summarize_vitals(samples)
+    fault_diff = None
+    if not getattr(args, "no_preflight_faults", False) and before_faults is not None:
+        after_faults = capture_fault_snapshot(adb)
+        fault_diff = diff_fault_snapshots(before_faults, after_faults)
+
+    if getattr(args, "run_dir", None):
+        attach_to_run_json(args.run_dir, vitals=summary, faults=fault_diff, adb=adb)
+
+    faults_clean = fault_diff is None or bool(fault_diff.get("clean"))
+    ok = cmd_ok and faults_clean
+    exit_code = 0 if ok else (3 if not faults_clean else 1)
+
+    result = redact_obj(
+        {
+            "ok": ok,
+            "command": cmd,
+            "cmd_ok": cmd_ok,
+            "cmd_error": cmd_error,
+            "stdout": cmd_stdout.strip()[:2000] if cmd_stdout else "",
+            "gpu_preflight": gpu_preflight,
+            "vitals": summary,
+            "faults": fault_diff,
+        },
+        adb,
+    )
+    return exit_code, result
+
+
+def handle_bench_cli(adb: Any, args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    raw_cmd = list(getattr(args, "bench_cmd", []) or [])
+    if raw_cmd and raw_cmd[0] == "--":
+        raw_cmd = raw_cmd[1:]
+    if not raw_cmd:
+        msg = "bench requires a device command after '--'"
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    try:
+        cmd = wrap_taskset(raw_cmd, args.taskset) if getattr(args, "taskset", None) else raw_cmd
+    except ValueError as exc:
+        msg = redact_text(str(exc), adb)
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    try:
+        try:
+            from .lock import LockError, device_guard  # type: ignore
+        except ImportError:
+            LockError = None  # type: ignore
+            device_guard = None  # type: ignore
+
+        if device_guard is not None and not getattr(args, "no_lock", False):
+            guard_kwargs: dict[str, Any] = {}
+            params = inspect.signature(device_guard).parameters
+            if "owner" in params and getattr(args, "lock_owner", None) is not None:
+                guard_kwargs["owner"] = args.lock_owner
+            if "lock_dir" in params and getattr(args, "lock_dir", None) is not None:
+                guard_kwargs["lock_dir"] = args.lock_dir
+            if "command" in params:
+                guard_kwargs["command"] = "bench"
+            try:
+                with device_guard(adb, **guard_kwargs):
+                    exit_code, result = _run_bench_body(adb, args, cmd)
+            except Exception as exc:
+                if LockError is not None and isinstance(exc, LockError):
+                    raise VitalsGateError(str(exc), exit_code=4) from None
+                raise
+        else:
+            exit_code, result = _run_bench_body(adb, args, cmd)
+
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            energy = (result.get("vitals") or {}).get("energy") or {}
+            print(
+                f"bench ok={result['ok']} duration={energy.get('duration_s')}s "
+                f"net_mj={energy.get('net_mj')} est_mj={energy.get('estimated_mj')}"
+            )
+        return exit_code
+    except VitalsGateError as exc:
+        msg = redact_text(str(exc), adb)
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg, "exit_code": exc.exit_code}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return exc.exit_code
+    except (VitalsError, FileNotFoundError, ValueError) as exc:
+        msg = redact_text(str(exc), adb)
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
