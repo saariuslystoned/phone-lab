@@ -1,7 +1,8 @@
-"""CLI: `python3 -m phonelab inventory | serve | cua demo | tree | marks | tap | capture | record | ssim | drag | swipe | key | launch | dismiss-modals | stage-driver | check-maps | verify-apk | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | capture | record | ssim | tree | marks | tap | drag | swipe | key | launch | dismiss-modals | stage-driver | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -9,8 +10,9 @@ import sys
 import time
 from pathlib import Path
 
-from .adb import Adb, AdbError
+from .adb import Adb, AdbError, redact_text
 from .capture import handle_capture_cli, register_capture_cli
+from .devices import connect_wireless, enable_tcpip, list_devices, pair_wireless
 from .displays import inventory, resolve_display, to_json
 from .driving import (
     DriveError,
@@ -19,10 +21,13 @@ from .driving import (
     resolve_coordinates,
     tap_xy,
 )
+from .faults import handle_faults_cli, register_faults_cli
+from .lock import LockError, acquire_lock, device_guard, device_lock_key, lock_status, release_lock, renew_lock
 from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
 from .staging import handle_staging_cli, register_staging_cli
+from .vitals import handle_bench_cli, handle_vitals_cli, register_bench_cli, register_vitals_cli
 
 DEFAULT_RUNS_DIR = "runs/phone-lab-runs"
 
@@ -79,7 +84,6 @@ class _FallbackDumper:
 
     def start(self) -> None:
         from .tree import TreeDumper, TreeError
-        from .uiautomator import UiautomatorDumper
 
         if self.force_uiautomator or self.jar is None:
             if not self.allow_fallback and not self.force_uiautomator:
@@ -122,6 +126,22 @@ class _FallbackDumper:
                 self._treedump.stop()
             finally:
                 self._treedump = None
+
+
+def _emit_json(payload: dict, adb: Adb | None = None) -> None:
+    text = json.dumps(payload, indent=2)
+    print(adb.redact(text) if adb is not None else redact_text(text))
+
+
+def _emit_error(args: argparse.Namespace, message: str, *, code: int, adb: Adb | None = None, **extra: object) -> int:
+    safe = adb.redact(message) if adb is not None else redact_text(message)
+    if getattr(args, "json", False):
+        payload: dict[str, object] = {"ok": False, "error": safe, "exit_code": code}
+        payload.update(extra)
+        _emit_json(payload, adb)
+    else:
+        print(f"error: {safe}", file=sys.stderr)
+    return code
 
 
 def run_marks(adb, dumper, args, device_dir: Path, display_lookup=None) -> tuple[int, dict]:
@@ -209,8 +229,45 @@ def build_parser() -> argparse.ArgumentParser:
     device = argparse.ArgumentParser(add_help=False)
     device.add_argument("--serial", help="device serial; also read from ANDROID_SERIAL")
     device.add_argument("--model", help='pick the device by model name, e.g. "Pixel 10 Pro Fold"')
+    device.add_argument("--device", help="pick the device by codename, product, model, or tag (e.g. rango)")
     device.add_argument("--allow-emulators", action="store_true",
                         help="let an emulator-* device be chosen implicitly (never the default on a shared machine)")
+    device.add_argument("--wireless", action="store_true",
+                        help="prefer wireless ADB transport when a device is attached over both USB and Wi-Fi")
+    device.add_argument("--json", action="store_true", help="emit structured JSON output")
+    device.add_argument("--lock-owner", help="cooperative device lock owner identity")
+    device.add_argument("--lock-dir", help="override cooperative device lock directory")
+    device.add_argument("--no-lock", action="store_true", help="skip cooperative device lock and busy-process guard")
+
+    sub.add_parser("devices", help="list attached devices (models, transports, and hardware ids only)",
+                   parents=[device])
+
+    conn = sub.add_parser("connect", help="enable ADB over TCP/IP, pair, or connect wirelessly", parents=[device])
+    conn.add_argument("target", nargs="?", help="wireless target host:port or TLS service name")
+    conn.add_argument("--pair", metavar="CODE", help="pair with `target` using wireless debugging pairing code")
+    conn.add_argument("--tcpip", action="store_true", help="enable ADB over TCP/IP on the resolved USB device")
+    conn.add_argument("--port", type=int, default=5555, help="TCP port for --tcpip (default 5555)")
+
+    lck = sub.add_parser("lock", help="manage cooperative device locks", parents=[])
+    lck_sub = lck.add_subparsers(dest="lock_command", required=True)
+    lck_status = lck_sub.add_parser("status", help="show lock and quarantine state", parents=[device])
+    lck_status.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+
+    lck_acq = lck_sub.add_parser("acquire", help="acquire a cooperative device lock", parents=[device])
+    lck_acq.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
+    lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
+    lck_acq.add_argument("--force", action="store_true", help="override an existing live lock")
+    lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+
+    lck_ren = lck_sub.add_parser("renew", help="renew an existing cooperative device lock", parents=[device])
+    lck_ren.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
+    lck_ren.add_argument("--ttl", type=float, default=1800.0, help="new TTL in seconds (default 1800)")
+    lck_ren.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+
+    lck_rel = lck_sub.add_parser("release", help="release a cooperative device lock", parents=[device])
+    lck_rel.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
+    lck_rel.add_argument("--force", action="store_true", help="release even if owned by another owner")
+    lck_rel.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     sub.add_parser("inventory", help="print every display as JSON", parents=[device])
 
@@ -273,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     trc.add_argument("--host", default="127.0.0.1")
     trc.add_argument("--port", type=int, default=8792)
     trc.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR)
+    trc.add_argument("--json", action="store_true", help="emit structured JSON output")
 
     cua = sub.add_parser("cua", help="cua-driver helpers")
     cua_sub = cua.add_subparsers(dest="cua_command", required=True)
@@ -323,49 +381,183 @@ def build_parser() -> argparse.ArgumentParser:
         help="self-heal a missing ref within this many px (0 = only in place)",
     )
 
+    register_vitals_cli(sub, device)
+    register_bench_cli(sub, device)
+    register_faults_cli(sub, device)
+
     return parser
+
+
+def _resolve_adb(args: argparse.Namespace) -> Adb:
+    return Adb(
+        args.serial,
+        model=args.model,
+        allow_emulators=args.allow_emulators,
+        device=args.device,
+        wireless=args.wireless,
+    ).resolve()
+
+
+def _handle_devices(args: argparse.Namespace) -> int:
+    try:
+        records = list_devices(
+            allow_emulators=True,
+            prefer_wireless=args.wireless,
+        )
+    except AdbError as exc:
+        return _emit_error(args, str(exc), code=2)
+
+    if args.model:
+        from .adb import normalize_model
+        records = [r for r in records if normalize_model(r.model) == normalize_model(args.model)]
+    if args.device:
+        from .devices import match_device
+        records = match_device(records, args.device)
+
+    public_list = [r.to_public_dict() for r in records]
+    if args.json:
+        _emit_json({"ok": True, "count": len(public_list), "devices": public_list})
+    elif not public_list:
+        print("no devices attached")
+    else:
+        for item in public_list:
+            codename = f" codename={item['codename']}" if item["codename"] else ""
+            print(
+                f"{item['tag']}  {item['model']} ({item['kind']}, {','.join(item['transports'])})"
+                f"{codename} id={item['hardware_id']}"
+            )
+    return 0
+
+
+def _handle_connect(args: argparse.Namespace) -> int:
+    if not args.tcpip and not args.target:
+        return _emit_error(args, "specify a wireless target or --tcpip", code=2)
+    if args.pair and not args.target:
+        return _emit_error(args, "--pair requires a target host:port", code=2)
+
+    results: list[dict] = []
+    adb: Adb | None = None
+    try:
+        if args.tcpip:
+            adb = _resolve_adb(args)
+            results.append(enable_tcpip(adb, port=args.port))
+        if args.pair:
+            results.append(pair_wireless(args.target, args.pair))
+        elif args.target:
+            results.append(connect_wireless(args.target))
+    except AdbError as exc:
+        return _emit_error(args, str(exc), code=2, adb=adb)
+
+    payload = results[0] if len(results) == 1 else {"ok": True, "steps": results}
+    if args.json:
+        _emit_json(payload, adb)
+    else:
+        for step in results:
+            print(step.get("message", "ok"))
+    return 0
+
+
+def _handle_lock(args: argparse.Namespace) -> int:
+    adb: Adb | None = None
+    try:
+        if getattr(args, "device_key", None):
+            key = device_lock_key(args.device_key)
+        else:
+            adb = _resolve_adb(args)
+            key = device_lock_key(adb)
+    except AdbError as exc:
+        return _emit_error(args, str(exc), code=2, adb=adb)
+
+    owner = getattr(args, "owner", None) or getattr(args, "lock_owner", None)
+    lock_dir = getattr(args, "lock_dir", None)
+    try:
+        if args.lock_command == "status":
+            res = lock_status(key, lock_dir=lock_dir)
+            if args.json:
+                _emit_json({"ok": True, **res}, adb)
+            else:
+                state = "quarantined" if res["quarantined"] else ("locked" if res["locked"] else "unlocked")
+                who = f" owner={res['lock'].get('owner')}" if res["locked"] and res["lock"] else ""
+                print(f"{res['device']}: {state}{who}")
+            return 0
+        if args.lock_command == "acquire":
+            eff_owner = owner or f"phonelab-{os.getpid()}"
+            lock_info = acquire_lock(
+                key,
+                owner=eff_owner,
+                ttl_s=args.ttl,
+                lock_dir=lock_dir,
+                command="lock acquire",
+                force=args.force,
+            )
+            if args.json:
+                _emit_json({"ok": True, "lock": lock_info}, adb)
+            else:
+                print(f"{lock_info['device']}: acquired by {lock_info['owner']} until {lock_info['expires_at']}")
+            return 0
+        if args.lock_command == "renew":
+            lock_info = renew_lock(key, owner=owner, ttl_s=args.ttl, lock_dir=lock_dir)
+            if args.json:
+                _emit_json({"ok": True, "lock": lock_info}, adb)
+            else:
+                print(f"{lock_info['device']}: renewed for {lock_info['owner']} until {lock_info['expires_at']}")
+            return 0
+        if args.lock_command == "release":
+            res = release_lock(key, owner=owner, lock_dir=lock_dir, force=args.force)
+            if args.json:
+                _emit_json({"ok": True, **res}, adb)
+            else:
+                state = "released" if res["released"] else f"not released ({res.get('reason', 'unknown')})"
+                print(f"{res['device']}: {state}")
+            return 0
+    except LockError as exc:
+        return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "devices":
+        return _handle_devices(args)
+    if args.command == "connect":
+        return _handle_connect(args)
+    if args.command == "lock":
+        return _handle_lock(args)
     if args.command == "trace":
         from .trace import serve_trace
         serve_trace(args.host, args.port, Path(args.runs_dir))
         return 0
     if args.command == "ssim":
         return handle_ssim_cli(args)
+    if args.command == "faults" and getattr(args, "faults_command", None) == "diff":
+        return handle_faults_cli(None, args)
     if args.command == "tap":
         has_coord = (args.xy is not None) or (args.pct is not None)
         if has_coord:
             if args.xy is not None and args.pct is not None:
-                print("error: pass only one of --xy or --pct", file=sys.stderr)
-                return 2
+                return _emit_error(args, "pass only one of --xy or --pct", code=2)
             if args.target is not None:
-                print("error: cannot combine positional target with --xy/--pct", file=sys.stderr)
-                return 2
+                return _emit_error(args, "cannot combine positional target with --xy/--pct", code=2)
         else:
             if args.logical_id is None or args.target is None:
-                print("error: tap requires `<logical_id> <target>` or `--xy`/`--pct`", file=sys.stderr)
-                return 2
+                return _emit_error(args, "tap requires `<logical_id> <target>` or `--xy`/`--pct`", code=2)
     if args.command == "cua" and not args.driver:
-        print("error: --driver PATH (or PHONELAB_CUA_DRIVER) is required", file=sys.stderr)
-        return 2
+        return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
     if args.command == "trail":
         driver_val = getattr(args, "driver", None) or os.environ.get("PHONELAB_CUA_DRIVER")
         if not driver_val:
-            print("error: --driver PATH (or PHONELAB_CUA_DRIVER) is required", file=sys.stderr)
-            return 2
+            return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
         jar = _resolve_treedump_jar(getattr(args, "treedump_jar", None))
         if not jar:
-            print("error: --treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", file=sys.stderr)
-            return 2
+            return _emit_error(args, "--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", code=2)
 
     try:
-        adb = Adb(args.serial, model=args.model, allow_emulators=args.allow_emulators).resolve()
+        adb = _resolve_adb(args)
     except AdbError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _emit_error(args, str(exc), code=2)
 
+    if not getattr(adb, "lock_key", None):
+        adb.lock_key = device_lock_key(adb)
     tag = getattr(args, "device_tag", None) or adb.tag
     adb.tag = tag
     runs_root = Path(getattr(args, "runs_dir", DEFAULT_RUNS_DIR))
@@ -373,48 +565,83 @@ def main(argv: list[str] | None = None) -> int:
     registry = Registry(runs_root, tag)
 
     if args.command == "inventory":
-        print(json.dumps([to_json(d) for d in inventory(adb)], indent=2))
+        displays = [to_json(d) for d in inventory(adb)]
+        if args.json:
+            _emit_json({"ok": True, "device": adb.tag, "displays": displays}, adb)
+        else:
+            print(adb.redact(json.dumps(displays, indent=2)))
         return 0
     if args.command == "capture":
         return handle_capture_cli(args, adb, device_dir)
     if args.command == "record":
         return handle_record_cli(args, adb, device_dir)
-    driving_rc = handle_driving_cli(args, adb, device_dir)
-    if driving_rc is not None:
-        return driving_rc
+    if args.command in ("drag", "swipe", "key", "launch", "dismiss-modals"):
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command=args.command,
+                no_lock=args.no_lock,
+            ):
+                driving_rc = handle_driving_cli(args, adb, device_dir)
+                if driving_rc is not None:
+                    return driving_rc
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+    if args.command == "stage-driver":
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command="stage-driver",
+                no_lock=args.no_lock,
+            ):
+                staging_rc = handle_staging_cli(args, adb, device_dir)
+                if staging_rc is not None:
+                    return staging_rc
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
     staging_rc = handle_staging_cli(args, adb, device_dir)
     if staging_rc is not None:
         return staging_rc
     if args.command == "tap" and (args.xy is not None or args.pct is not None):
         try:
-            selector = args.display if args.display is not None else (
-                args.logical_id if args.logical_id is not None else "active"
-            )
-            displays = inventory(adb)
-            target_disp = resolve_display(displays, selector)
-            x, y = resolve_coordinates(target_disp, xy=args.xy, pct=args.pct)
-            if target_disp.logical_id is None:
-                raise DriveError(f"display {target_disp.name!r} has no logical_id")
-            res = tap_xy(adb, x, y, logical_id=int(target_disp.logical_id))
-            print(adb.redact(json.dumps(res, indent=2)))
-            return 0
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command="tap",
+                no_lock=args.no_lock,
+            ):
+                selector = args.display if args.display is not None else (
+                    args.logical_id if args.logical_id is not None else "active"
+                )
+                displays = inventory(adb)
+                target_disp = resolve_display(displays, selector)
+                x, y = resolve_coordinates(target_disp, xy=args.xy, pct=args.pct)
+                if target_disp.logical_id is None:
+                    raise DriveError(f"display {target_disp.name!r} has no logical_id")
+                res = tap_xy(adb, x, y, logical_id=int(target_disp.logical_id))
+                print(adb.redact(json.dumps(res, indent=2)))
+                return 0
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
         except (DriveError, ValueError, AdbError) as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 1
+            return _emit_error(args, str(exc), code=1, adb=adb)
     if args.command == "tree":
         jar = _resolve_treedump_jar(args.treedump_jar)
         allow_fb = not getattr(args, "no_fallback", False)
         force_uia = bool(getattr(args, "fallback_uiautomator", False))
         if not jar and not allow_fb and not force_uia:
-            print("error: --treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", file=sys.stderr)
-            return 2
+            return _emit_error(args, "--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", code=2, adb=adb)
         from .tree import TreeError, packages_with
         from .refs import assign_refs
         try:
             pkgs = packages_with(args.app)
         except TreeError as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 2
+            return _emit_error(args, str(exc), code=2, adb=adb)
         dumper = _FallbackDumper(adb, jar, pkgs, force_uiautomator=force_uia, allow_fallback=allow_fb)
         try:
             dumper.start()
@@ -424,8 +651,7 @@ def main(argv: list[str] | None = None) -> int:
             print(adb.redact(json.dumps(reply, indent=2)))
             return 0 if reply.get("ok") else 1
         except TreeError as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 1
+            return _emit_error(args, str(exc), code=1, adb=adb)
         finally:
             dumper.stop()
     if args.command in ("marks", "tap"):
@@ -433,26 +659,33 @@ def main(argv: list[str] | None = None) -> int:
         allow_fb = not getattr(args, "no_fallback", False)
         force_uia = bool(getattr(args, "fallback_uiautomator", False))
         if not jar and not allow_fb and not force_uia:
-            print("error: --treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", file=sys.stderr)
-            return 2
+            return _emit_error(args, "--treedump-jar (or PHONELAB_TREEDUMP_JAR) is required", code=2, adb=adb)
         from .tree import TreeError, packages_with
         try:
             pkgs = packages_with(args.app)
         except TreeError as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 2
+            return _emit_error(args, str(exc), code=2, adb=adb)
         dumper = _FallbackDumper(adb, jar, pkgs, force_uiautomator=force_uia, allow_fallback=allow_fb)
         try:
-            dumper.start()
             if args.command == "marks":
+                dumper.start()
                 code, result = run_marks(adb, dumper, args, device_dir)
             else:
-                code, result = run_tap(adb, dumper, args, pkgs)
+                with device_guard(
+                    adb,
+                    owner=args.lock_owner,
+                    lock_dir=args.lock_dir,
+                    command="tap",
+                    no_lock=args.no_lock,
+                ):
+                    dumper.start()
+                    code, result = run_tap(adb, dumper, args, pkgs)
             print(adb.redact(json.dumps(result, indent=2)))
             return code
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
         except (TreeError, AdbError) as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 1
+            return _emit_error(args, str(exc), code=1, adb=adb)
         finally:
             dumper.stop()
     if args.command == "serve":
@@ -464,10 +697,13 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _terminate)
         jar = _resolve_treedump_jar(args.treedump_jar)
         driver = Path(args.driver) if args.driver else None
-        return serve(adb, registry, args.host, args.port, device_dir, args.max_height,
-                     driver=driver, treedump_jar=jar, stream_human=args.stream_human,
-                     stream_bitrate=args.stream_bitrate, stream_max_fps=args.stream_max_fps,
-                     apps=args.app)
+        rc = serve(adb, registry, args.host, args.port, device_dir, args.max_height,
+                   driver=driver, treedump_jar=jar, stream_human=args.stream_human,
+                   stream_bitrate=args.stream_bitrate, stream_max_fps=args.stream_max_fps,
+                   apps=args.app)
+        if args.json:
+            _emit_json({"ok": rc == 0, "command": "serve", "device": adb.tag, "exit_code": rc}, adb)
+        return rc
     if args.command == "cua":
         from .cua import CuaDriver, demo as run_demo
 
@@ -475,8 +711,24 @@ def main(argv: list[str] | None = None) -> int:
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, _terminate)
-        return run_demo(adb, CuaDriver(adb, Path(args.driver)), registry,
-                        args.duration, args.tap_every, not args.no_taps)
+        try:
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command="cua demo",
+                no_lock=args.no_lock,
+            ):
+                if args.json:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        rc = run_demo(adb, CuaDriver(adb, Path(args.driver)), registry,
+                                      args.duration, args.tap_every, not args.no_taps)
+                    _emit_json({"ok": rc == 0, "command": "cua demo", "device": adb.tag, "exit_code": rc}, adb)
+                    return rc
+                return run_demo(adb, CuaDriver(adb, Path(args.driver)), registry,
+                                args.duration, args.tap_every, not args.no_taps)
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
     if args.command == "trail":
         from .replay import AdbBackend, record, replay
 
@@ -491,41 +743,97 @@ def main(argv: list[str] | None = None) -> int:
         trails_dir = Path(args.trails_dir) if getattr(args, "trails_dir", None) else device_dir / "trails"
 
         try:
-            if args.trail_command == "record":
-                if args.script == "-":
-                    script_text = sys.stdin.read()
-                else:
-                    script_text = Path(args.script).read_text()
-                return record(
-                    backend,
-                    registry,
-                    device_dir,
-                    trails_dir,
-                    args.name,
-                    script_text,
-                    capture_human=not args.agent_only,
-                    cua_size=args.cua_size,
-                    cua_density=args.cua_density,
-                    apps=getattr(args, "app", []),
-                )
-            if args.trail_command == "replay":
-                return replay(
-                    backend,
-                    registry,
-                    device_dir,
-                    Path(args.trail),
-                    times=args.times,
-                    source_run_id=args.source_run_id,
-                    capture_human=not args.agent_only,
-                    stop_on_fail=not args.continue_on_fail,
-                    max_heal_px=args.max_heal_px,
-                    cua_size=args.cua_size,
-                    cua_density=args.cua_density,
-                    apps=getattr(args, "app", []),
-                )
+            with device_guard(
+                adb,
+                owner=args.lock_owner,
+                lock_dir=args.lock_dir,
+                command=f"trail {args.trail_command}",
+                no_lock=args.no_lock,
+            ):
+                if args.trail_command == "record":
+                    if args.script == "-":
+                        script_text = sys.stdin.read()
+                    else:
+                        script_text = Path(args.script).read_text()
+                    if args.json:
+                        with contextlib.redirect_stdout(sys.stderr):
+                            rc = record(
+                                backend,
+                                registry,
+                                device_dir,
+                                trails_dir,
+                                args.name,
+                                script_text,
+                                capture_human=not args.agent_only,
+                                cua_size=args.cua_size,
+                                cua_density=args.cua_density,
+                                apps=getattr(args, "app", []),
+                            )
+                        _emit_json(
+                            {"ok": rc == 0, "command": "trail record", "name": args.name,
+                             "device": adb.tag, "exit_code": rc},
+                            adb,
+                        )
+                        return rc
+                    return record(
+                        backend,
+                        registry,
+                        device_dir,
+                        trails_dir,
+                        args.name,
+                        script_text,
+                        capture_human=not args.agent_only,
+                        cua_size=args.cua_size,
+                        cua_density=args.cua_density,
+                        apps=getattr(args, "app", []),
+                    )
+                if args.trail_command == "replay":
+                    if args.json:
+                        with contextlib.redirect_stdout(sys.stderr):
+                            rc = replay(
+                                backend,
+                                registry,
+                                device_dir,
+                                Path(args.trail),
+                                times=args.times,
+                                source_run_id=args.source_run_id,
+                                capture_human=not args.agent_only,
+                                stop_on_fail=not args.continue_on_fail,
+                                max_heal_px=args.max_heal_px,
+                                cua_size=args.cua_size,
+                                cua_density=args.cua_density,
+                                apps=getattr(args, "app", []),
+                            )
+                        _emit_json(
+                            {"ok": rc == 0, "command": "trail replay", "trail": str(args.trail),
+                             "device": adb.tag, "exit_code": rc},
+                            adb,
+                        )
+                        return rc
+                    return replay(
+                        backend,
+                        registry,
+                        device_dir,
+                        Path(args.trail),
+                        times=args.times,
+                        source_run_id=args.source_run_id,
+                        capture_human=not args.agent_only,
+                        stop_on_fail=not args.continue_on_fail,
+                        max_heal_px=args.max_heal_px,
+                        cua_size=args.cua_size,
+                        cua_density=args.cua_density,
+                        apps=getattr(args, "app", []),
+                    )
+        except LockError as exc:
+            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
         except Exception as exc:
-            print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
-            return 1
+            return _emit_error(args, str(exc), code=1, adb=adb)
+    if args.command == "vitals":
+        return handle_vitals_cli(adb, args)
+    if args.command == "bench":
+        return handle_bench_cli(adb, args)
+    if args.command == "faults":
+        return handle_faults_cli(adb, args)
     return 2
 
 
