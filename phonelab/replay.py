@@ -375,6 +375,8 @@ class RunWriter:
         session: dict | None,
         command: str,
         heal: dict | None = None,
+        vitals: dict | None = None,
+        faults: dict | None = None,
     ) -> None:
         self.runs_dir = Path(runs_dir)
         self.run_id = run_id
@@ -388,6 +390,8 @@ class RunWriter:
         self.session = session
         self.command = command
         self.heal = heal
+        self.vitals = vitals
+        self.faults = faults
         self.run_dir = self.runs_dir / self.run_id
         self.steps_summary: list[dict] = []
         self.started_at = time.time()
@@ -437,7 +441,30 @@ class RunWriter:
                 "command": self.command,
             },
         }
+        if self.vitals is not None:
+            run_doc["vitals"] = self.vitals
+        if self.faults is not None:
+            run_doc["faults"] = self.faults
         _atomic_write_json(self.run_dir / "run.json", run_doc)
+
+    def _attach_section(self, key: str, value: dict | None) -> None:
+        run_file = self.run_dir / "run.json"
+        if not run_file.is_file():
+            return
+        run_doc = json.loads(run_file.read_text())
+        if value is None:
+            run_doc.pop(key, None)
+        else:
+            run_doc[key] = value
+        _atomic_write_json(run_file, run_doc)
+
+    def attach_vitals(self, vitals: dict | None) -> None:
+        self.vitals = vitals
+        self._attach_section("vitals", vitals)
+
+    def attach_faults(self, faults: dict | None) -> None:
+        self.faults = faults
+        self._attach_section("faults", faults)
 
     def step_dir(self, index: int) -> Path:
         d = self.run_dir / "steps" / f"{index:03d}"
@@ -537,6 +564,10 @@ class RunWriter:
                 "command": self.command,
             },
         }
+        if self.vitals is not None:
+            run_doc["vitals"] = self.vitals
+        if self.faults is not None:
+            run_doc["faults"] = self.faults
         _atomic_write_json(self.run_dir / "run.json", run_doc)
         return run_doc
 

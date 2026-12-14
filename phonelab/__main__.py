@@ -11,7 +11,9 @@ from pathlib import Path
 
 from .adb import Adb, AdbError
 from .displays import inventory, to_json
+from .faults import handle_faults_cli, register_faults_cli
 from .sessions import Registry
+from .vitals import handle_bench_cli, handle_vitals_cli, register_bench_cli, register_vitals_cli
 
 DEFAULT_RUNS_DIR = "runs/phone-lab-runs"
 
@@ -219,6 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="self-heal a missing ref within this many px (0 = only in place)",
     )
 
+    register_vitals_cli(sub, device)
+    register_bench_cli(sub, device)
+    register_faults_cli(sub, device)
+
     return parser
 
 
@@ -228,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
         from .trace import serve_trace
         serve_trace(args.host, args.port, Path(args.runs_dir))
         return 0
+    if args.command == "faults" and getattr(args, "faults_command", None) == "diff":
+        return handle_faults_cli(None, args)
     if args.command == "cua" and not args.driver:
         print("error: --driver PATH (or PHONELAB_CUA_DRIVER) is required", file=sys.stderr)
         return 2
@@ -377,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"error: {adb.redact(str(exc))}", file=sys.stderr)
             return 1
+    if args.command == "vitals":
+        return handle_vitals_cli(adb, args)
+    if args.command == "bench":
+        return handle_bench_cli(adb, args)
+    if args.command == "faults":
+        return handle_faults_cli(adb, args)
     return 2
 
 
