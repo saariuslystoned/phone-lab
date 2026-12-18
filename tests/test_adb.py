@@ -121,6 +121,18 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("adb: device '<serial>' not found", redacted)
         self.assertEqual(redact_text("adb: device offline"), "adb: device offline")
 
+    def test_am_failure_uses_redacted_stdout_or_exit_code_when_stderr_empty(self):
+        adb = Adb(serial=FOLD)
+        for stdout, expected in ((f"Error: unable to resolve intent on {FOLD}", "unable to resolve intent on <serial>"),
+                                 ("", "exit 7")):
+            with self.subTest(stdout=stdout), mock.patch.object(
+                adb, "_run", return_value=SimpleNamespace(returncode=7, stdout=stdout, stderr="  ")
+            ):
+                with self.assertRaises(AdbError) as ctx:
+                    adb.shell("am", "start")
+                self.assertIn(expected, str(ctx.exception))
+                self.assertNotIn(FOLD, str(ctx.exception))
+
     def test_adb_redact_uses_known_serials_and_patterns(self):
         adb = Adb(serial=FOLD)
         adb._known_serials.add(WIFI_ENDPOINT)

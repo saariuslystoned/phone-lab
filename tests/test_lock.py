@@ -8,6 +8,8 @@ import os
 import re
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -513,6 +515,33 @@ class StaleHolderQuarantineAndReconcileTests(unittest.TestCase):
                     lock_dir=lock_dir,
                 )
             self.assertEqual(ctx_live.exception.reason, "active_holder")
+
+    def test_cli_lock_survives_acquire_process_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [sys.executable, "-m", "phonelab", "lock", "acquire", "--device-key", "test-device",
+                    "--lock-dir", tmp, "--owner", "driver", "--json"]
+            subprocess.run(args, check=True, capture_output=True)
+            status = lock_status("test-device", lock_dir=tmp)
+            self.assertTrue(status["locked"])
+            self.assertEqual(status["lock"]["pid"], os.getpid())
+            self.assertFalse(status["quarantined"])
+
+    def test_cli_reacquire_keeps_explicit_holder(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            args = ["lock", "acquire", "--device-key", "test-device", "--lock-dir", tmp, "--owner", "driver"]
+            self.assertEqual(cli_main([*args, "--pid", str(os.getpid())]), 0)
+            self.assertEqual(cli_main(args), 0)
+            self.assertEqual(lock_status("test-device", lock_dir=tmp)["lock"]["pid"], os.getpid())
+
+    def test_cli_explicit_dead_pid_still_quarantines(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            rc = cli_main(["lock", "acquire", "--device-key", "test-device", "--lock-dir", tmp,
+                           "--owner", "driver", "--pid", "987654", "--json"])
+            self.assertEqual(rc, 0)
+            with mock.patch("phonelab.lock.os.kill", side_effect=ProcessLookupError):
+                status = lock_status("test-device", lock_dir=tmp)
+            self.assertEqual(status["stale_holder"]["pid"], 987654)
+            self.assertEqual(status["quarantine_reason"], "dead_holder_pid")
 
     def test_cli_lock_reconcile_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:

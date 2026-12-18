@@ -63,6 +63,18 @@ python3 -m phonelab trail record my_script.txt --name my-trail --app com.example
 python3 -m phonelab trail replay my-trail.json --app com.example.app
 ```
 
+To drive a busy UI app, acquire a lock **before launching**, then pass the same
+`--lock-owner` to `tap`, `drag`, `swipe`, `key`, or `dismiss-modals`. This keeps
+other operators out and still blocks busy compute jobs. New CLI locks track the
+parent process; use `--pid` for a longer-lived holder if the shell is temporary.
+
+```bash
+phonelab lock acquire --owner ui-session
+phonelab launch com.example.app --lock-owner ui-session
+phonelab tap --pct 0.5,0.45 --lock-owner ui-session
+phonelab lock release --owner ui-session
+```
+
 ### Visual proof, zero-a11y driving, and driver staging (Tier 1 & Tier 2)
 
 - **Foldable posture & visual proof (Tier 1 #3):** `phonelab capture` strips multi-display PNG prefixes, rejects black/blank frames (`--assert-nonblack`), supports bursts, and resolves foldable cover/inner/active displays (`detect_posture`, `resolve_display`). `phonelab record` records MP4 clips via `screenrecord`, verifies streams with `ffprobe`, extracts a keyframe PNG, and cleans device temp files. `phonelab ssim` compares still PNGs or directories offline with Wang et al. luminance SSIM, shift alignment, and optional crops.

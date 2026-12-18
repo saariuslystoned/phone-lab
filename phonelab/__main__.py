@@ -266,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     lck_acq.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
     lck_acq.add_argument("--workload", help="optional workload domain (e.g. gpu, edgetpu, freesched)")
-    lck_acq.add_argument("--pid", type=int, help="holder PID to monitor on this host (default: current PID)")
+    lck_acq.add_argument("--pid", type=int, help="holder PID to monitor on this host (new locks default to parent PID)")
     lck_acq.add_argument("--process-start-token", help="optional holder process start token")
     lck_acq.add_argument("--force", action="store_true", help="override an existing live lock")
     lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
@@ -515,7 +515,8 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 lock_dir=lock_dir,
                 command="lock acquire",
                 force=args.force,
-                pid=getattr(args, "pid", None),
+                pid=args.pid,
+                default_pid=os.getppid(),
                 process_start_token=getattr(args, "process_start_token", None),
                 workload=getattr(args, "workload", None),
             )
