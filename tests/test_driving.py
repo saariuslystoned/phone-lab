@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from phonelab.adb import AdbError
 from phonelab.displays import Display
 from phonelab.driving import (
     DriveError,
@@ -172,6 +173,72 @@ class DrivingUnitTests(unittest.TestCase):
             launch_activity(ErrAdb(), "com.ex.app", ".Missing")
         self.assertIn("Error type 3", str(ctx_err.exception))
         self.assertNotIn("SECRET_SERIAL", str(ctx_err.exception))
+
+    def test_package_launch_resolves_alias_and_preserves_display(self):
+        package = "com.winlator.cmod"
+        component = f"{package}/com.winlator.MainActivity"
+        adb = FakeAdb()
+        with patch.object(adb, "shell", side_effect=[f"priority=0\n{component}\n", "Status: ok\n"]) as shell:
+            result = launch_activity(adb, package, logical_id=98)
+        self.assertTrue(result["ok"])
+        resolve, start = [c.args for c in shell.call_args_list]
+        self.assertIn("resolve-activity", resolve)
+        self.assertIn("android.intent.category.LAUNCHER", resolve)
+        self.assertIn(package, resolve)
+        self.assertEqual(start[:5], ("am", "start", "-W", "--display", "98"))
+        self.assertEqual(start[start.index("-n") + 1], component)
+
+    def test_package_launch_fallback_never_targets_another_package(self):
+        for resolution in ("No activity found", "com.other.app/.Launcher", AdbError("unsupported resolver")):
+            with self.subTest(resolution=resolution), patch.object(
+                FakeAdb, "shell", side_effect=[resolution, "Status: ok\n"]
+            ) as shell:
+                launch_activity(FakeAdb(), "com.example.app")
+                start = shell.call_args.args
+                self.assertIn("android.intent.category.LAUNCHER", start)
+                self.assertEqual(start[start.index("-p") + 1], "com.example.app")
+                self.assertNotIn("-n", start)
+
+    def test_package_launch_failure_identifies_target(self):
+        adb = FakeAdb()
+        failure = AdbError("adb shell am failed: exit 1")
+        with patch.object(adb, "shell", side_effect=["No activity found", failure]):
+            with self.assertRaises(DriveError) as ctx:
+                launch_activity(adb, "com.example.app")
+        self.assertIn("com.example.app", str(ctx.exception))
+        self.assertIn("exit 1", str(ctx.exception))
+
+    def test_modal_retries_missing_xml_then_closes_crash_dialog(self):
+        xml = ('<hierarchy><node text="Example keeps stopping">'
+               '<node resource-id="android:id/aerr_close" text="Close app" bounds="[20,40][60,80]"/>'
+               '</node></hierarchy>')
+        adb = FakeAdb()
+        replies = ["", AdbError("No such file or directory"), "", "", xml, "", ""]
+        with patch.object(adb, "shell", side_effect=replies) as shell:
+            result = dismiss_blocking_modals(adb, max_attempts=2)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["dismissed"][0]["kind"], "anr")
+        self.assertEqual([c.args[0] for c in shell.call_args_list],
+                         ["uiautomator", "cat", "rm", "uiautomator", "cat", "rm", "input"])
+        self.assertEqual(shell.call_args.args, ("input", "-d", "0", "tap", "40", "60"))
+
+    def test_modal_missing_xml_exhaustion_returns_redacted_cli_error_without_input(self):
+        adb = FakeAdb()
+        args = argparse.Namespace(command="dismiss-modals", max_attempts=2, anr_action="close", json=True)
+        failure = AdbError(f"No such file or directory on {adb.serial}")
+        out = io.StringIO()
+        with (
+            patch("phonelab.driving.inventory", return_value=[FOLD_INNER]),
+            patch.object(adb, "shell", side_effect=["", failure, ""] * 2) as shell,
+            redirect_stdout(out),
+        ):
+            rc = handle_driving_cli(args, adb)
+        self.assertEqual(rc, 1)
+        result = json.loads(out.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertIn("No such file", result["error"])
+        self.assertNotIn(adb.serial, out.getvalue())
+        self.assertEqual([c.args[0] for c in shell.call_args_list], ["uiautomator", "cat", "rm"] * 2)
 
     def test_detect_and_dismiss_blocking_modals(self):
         elf_tree = {

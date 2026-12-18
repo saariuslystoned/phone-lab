@@ -7,6 +7,7 @@ import math
 import re
 import shlex
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -14,6 +15,7 @@ from .adb import Adb, AdbError
 from .displays import Display, inventory, resolve_display
 from .refs import assign_refs, tap_point
 from .trails import PACKAGE_RE
+from .uiautomator import UiautomatorError, dump_uiautomator_tree
 
 _COORD_PAIR_RE = re.compile(r"^\s*(-?\d+)\s*[,xX]\s*(-?\d+)\s*$")
 _PCT_PAIR_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$")
@@ -257,6 +259,23 @@ def parse_am_start_error(output: str | None, package: str, activity: str | None 
     return None
 
 
+_LAUNCHER_INTENT = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+
+
+def _resolve_launcher(adb: Adb, package: str) -> str | None:
+    """Resolve the exported launcher or alias, whose class namespace may differ from the app ID."""
+    try:
+        out = adb.shell("cmd", "package", "resolve-activity", "--brief", "--user", "current",
+                        *_LAUNCHER_INTENT, "-p", package)
+    except AdbError:
+        return None  # Older package managers may not support this query.
+    for line in reversed(out.splitlines()):
+        pkg, _, activity = line.strip().partition("/")
+        if pkg == package and re.fullmatch(r"\.?[\w$]+(?:\.[\w$]+)*", activity):
+            return activity
+    return None
+
+
 def launch_activity(
     adb: Adb,
     package: str,
@@ -283,10 +302,14 @@ def launch_activity(
         if wait:
             am_cmd.append("-W")
         am_cmd.extend(["--display", str(lid)])
+        if not activity:
+            am_cmd.extend(_LAUNCHER_INTENT)
+            activity = _resolve_launcher(adb, package)
         if activity:
             am_cmd.extend(["-n", f"{package}/{activity}"])
         else:
-            am_cmd.extend(["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", package])
+            # Keep display targeting and -W even when resolution is unavailable.
+            am_cmd.extend(["-p", package])
 
         if extras:
             for k, v in extras.items():
@@ -301,7 +324,7 @@ def launch_activity(
 
         out = adb.shell(*[shlex.quote(a) for a in am_cmd], timeout=timeout)
     except AdbError as exc:
-        err_msg = parse_am_start_error(str(exc), package, activity) or str(exc)
+        err_msg = parse_am_start_error(str(exc), package, activity) or f"launch failed for {package}: {exc}"
         raise DriveError(_redact(adb, err_msg)) from None
 
     err = parse_am_start_error(out, package, activity)
@@ -473,11 +496,24 @@ def dismiss_blocking_modals(
                 pass
             finally:
                 dumper.stop()
-        from .uiautomator import dump_uiautomator_tree
         return dump_uiautomator_tree(adb, logical_id=lid)
 
-    for _ in range(max_attempts):
-        tree_reply = _read_tree()
+    if max_attempts < 1:
+        raise DriveError("max_attempts must be positive")
+    for attempt in range(max_attempts):
+        try:
+            tree_reply = _read_tree()
+        except UiautomatorError as exc:
+            tree_reply = {"ok": False, "error": str(exc)}
+        if not tree_reply.get("ok"):
+            # A failed dump is not evidence that the screen is clear. Never send blind input.
+            if attempt + 1 < max_attempts:
+                time.sleep(0.2)
+                continue
+            return {
+                "ok": False, "display_id": lid, "count": len(dismissed), "dismissed": dismissed,
+                "error": adb.redact(str(tree_reply.get("error") or "unable to read UI tree")),
+            }
         modal = detect_blocking_modal(tree_reply, anr_action=anr_action)
         if modal is None:
             break
@@ -620,7 +656,7 @@ def handle_driving_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | No
                 anr_action=args.anr_action, treedump_jar=jar,
             )
         print(adb.redact(json.dumps(res, indent=2)))
-        return 0
+        return 0 if res["ok"] else 1
     except (DriveError, AdbError, ValueError) as exc:
         err_msg = adb.redact(str(exc))
         if getattr(args, "json", False):

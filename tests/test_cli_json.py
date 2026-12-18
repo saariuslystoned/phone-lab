@@ -157,6 +157,37 @@ class CliSubcommandsJsonTests(unittest.TestCase):
             self.assertEqual(data["device"], "pixel-10-pro-fold")
             self.assertEqual(len(data["displays"]), 1)
 
+    def test_busy_ui_requires_matching_live_lease_and_still_blocks_compute(self):
+        adb = _resolved_adb()
+        disp = Display("0", "local:0", "Built-in", "physical", 0, 1080, 1920, "ON", None, 60, "human")
+        processes = "u0_a1 42 S com.winlator.cmod\n"
+        adb.shell = mock.Mock(side_effect=lambda *args, **kw: processes if args == ("ps", "-A") else "")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("phonelab.__main__._resolve_adb", return_value=adb),
+            mock.patch("phonelab.__main__.inventory", return_value=[disp]),
+            mock.patch("phonelab.driving.inventory", return_value=[disp]),
+        ):
+            def run(*argv):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = main([*argv, "--lock-dir", tmp, "--json"])
+                return rc, json.loads(out.getvalue()).get("reason")
+
+            tap = ("tap", "--xy", "10,20")
+            self.assertEqual(run(*tap, "--lock-owner", "driver"), (4, "busy"))
+            lease = acquire_lock("rango", owner="driver", lock_dir=tmp)
+            self.assertEqual(run(*tap), (4, "locked"))
+            self.assertEqual(run(*tap, "--lock-owner", "other"), (4, "locked"))
+            self.assertEqual(run(*tap, "--lock-owner", "driver"), (0, None))
+            self.assertEqual(run("key", "4", "--lock-owner", "driver"), (0, None))
+            self.assertEqual(run("stage-driver", "libtest.so", "--lock-owner", "driver"), (4, "busy"))
+            processes += "shell 43 R llama-bench\n"
+            self.assertEqual(run(*tap, "--lock-owner", "driver"), (4, "busy"))
+            self.assertEqual(lock_status("rango", lock_dir=tmp)["lock"]["lease_id"], lease["lease_id"])
+            inputs = [c.args for c in adb.shell.call_args_list if c.args[0] == "input"]
+            self.assertEqual(inputs, [("input", "-d", "0", "tap", "10", "20"), ("input", "-d", "0", "keyevent", "4")])
+
     def test_mutating_commands_enforce_guard_and_allow_no_lock(self):
         adb = _resolved_adb()
         with tempfile.TemporaryDirectory() as tmp:

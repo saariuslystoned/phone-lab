@@ -23,7 +23,9 @@ QUARANTINE_SCHEMA = "smoky.device-quarantine.v1"
 RECONCILE_SCHEMA = "smoky.device-reconcile.v1"
 ACCEPTED_SCHEMAS = ("smoky.device-lock.v1", "phone-lab.device-lock.v1")
 DEFAULT_TTL_S = 1800.0
-DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", "dolphin", "winlator", "egggame")
+_UI_PROCESSES = ("dolphin", "winlator", "egggame")
+DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", *_UI_PROCESSES)
+_UI_INPUT_COMMANDS = {"tap", "drag", "swipe", "key", "dismiss-modals"}
 
 _KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -573,12 +575,13 @@ def acquire_lock(
     command: str = "",
     force: bool = False,
     pid: int | None = None,
+    default_pid: int | None = None,
     host: str | None = None,
     process_start_token: str | None = None,
     workload: str | None = None,
     token_probe: Callable[[int], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Acquire (or re-acquire for the same owner) the cooperative whole-device lock for `device`."""
+    """Acquire or refresh a lease. `default_pid` applies only to new leases, not a refresh of a tracked holder."""
     if not owner or not owner.strip():
         raise LockError("lock owner must be non-empty", reason="invalid_owner")
     eff_ttl = float(ttl_seconds) if ttl_seconds is not None else float(ttl_s)
@@ -652,7 +655,7 @@ def acquire_lock(
             now=now,
             command=command,
             heartbeat_seq=0,
-            pid=pid,
+            pid=pid if pid is not None else default_pid,
             host=host,
             process_start_token=process_start_token,
             workload=workload,
@@ -989,7 +992,7 @@ def device_guard(
     - Reuses a live lock already held by `owner` without releasing it on exit.
     - Otherwise acquires a lock for this guard and releases it on exit.
     - Holds `LOCK_SH` on `.<device>.exec.lock` for the duration of the guarded block.
-    - Checks `check_busy_processes(adb, busy_patterns)` when `check_busy=True`.
+    - Checks busy processes; only input under a matching live lease may drive a running UI workload.
     """
     if no_lock:
         yield None
@@ -1047,6 +1050,9 @@ def device_guard(
 
         if check_busy:
             busy = check_busy_processes(adb, patterns=busy_patterns)
+            # A newly supplied owner name alone is not a lease. Never exempt compute jobs.
+            if not acquired_by_guard and command in _UI_INPUT_COMMANDS:
+                busy = [name for name in busy if name not in _UI_PROCESSES]
             if busy:
                 raise LockError(
                     f"device {key} is busy with running processes: {', '.join(busy)}",

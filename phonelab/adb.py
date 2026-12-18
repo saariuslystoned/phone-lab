@@ -199,7 +199,12 @@ class Adb:
     def shell(self, *args: str, timeout: float = 15) -> str:
         result = self._run(self._prefix() + ["shell", *args], timeout)
         if result.returncode:
-            raise AdbError(self.redact(f"adb shell {args[0]} failed: {result.stderr.strip()[:200]}"))
+            detail = result.stderr.strip()
+            # Activity Manager can print errors to stdout. Don't surface arbitrary shell data.
+            if not detail and args[:2] == ("am", "start"):
+                detail = result.stdout.strip()
+            message = detail or f"exit {result.returncode}"
+            raise AdbError(self.redact(f"adb shell {args[0]} failed: {message}")[:500])
         return result.stdout
 
     def exec_out(self, *args: str, timeout: float = 30) -> bytes:
