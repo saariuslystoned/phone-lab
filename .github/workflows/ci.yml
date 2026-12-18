@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Clean-room hygiene & offline unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run clean-room hygiene check (stdlib-only)
+        run: python3 tools/check_cleanroom.py
+      - name: Install Pillow and package
+        run: python3 -m pip install --upgrade pip "Pillow>=10.0" -e .
+      - name: Run offline unit tests
+        run: python3 -m unittest discover -s tests -v

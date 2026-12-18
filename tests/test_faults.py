@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -12,9 +13,12 @@ from unittest import mock
 from phonelab.__main__ import main as cli_main
 from phonelab.adb import AdbError
 from phonelab.faults import (
+    FaultsError,
+    VALID_VERDICTS,
     capture_fault_snapshot,
     check_stuck_gpu,
     diff_fault_snapshots,
+    load_signature_table,
     parse_dmesg,
     parse_dropbox,
     parse_kmsg,
@@ -22,6 +26,10 @@ from phonelab.faults import (
     parse_pvr_debug_dump,
     register_faults_cli,
 )
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+EDGETPU_SIG_FIXTURE = FIXTURES_DIR / "fault_signatures_edgetpu.json"
+WINDOW_CASES_FIXTURE = FIXTURES_DIR / "fault_window_cases.json"
 
 FAKE_SERIAL = "9Z8Y7X6W5V4U"
 FAKE_LAN = "198.51.100.77:5555"
@@ -318,6 +326,248 @@ class StuckGpuAndCliTests(unittest.TestCase):
         register_faults_cli(sub, parent)
         ns = parser.parse_args(["faults", "snapshot", "--json"])
         self.assertTrue(ns.json)
+
+
+class ThreeStateVerdictsContinuityAndSignaturesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cases = json.loads(WINDOW_CASES_FIXTURE.read_text(encoding="utf-8"))
+        self.sig_sha256 = hashlib.sha256(EDGETPU_SIG_FIXTURE.read_bytes()).hexdigest()
+
+    def _assert_valid_3state(self, verdicts: dict[str, str]) -> None:
+        for src, v in verdicts.items():
+            self.assertIn(v, VALID_VERDICTS, f"source {src!r} has non-3-state verdict {v!r}")
+
+    def test_case_1_ring_buffer_wrap_kmsg_and_dmesg(self):
+        c = self.cases["ring_buffer_wrap"]
+        # kmsg wrap
+        b_km = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["before_kmsg"]))
+        a_km = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["after_kmsg"]))
+        diff_km = diff_fault_snapshots(b_km, a_km)
+        self._assert_valid_3state(diff_km["source_verdicts"])
+        self.assertFalse(diff_km["continuity"]["continuity_ok"])
+        self.assertEqual(diff_km["continuity"]["discontinuity_reason"], "wrap")
+        self.assertTrue(diff_km["continuity"]["wrap_detected"])
+        self.assertEqual(diff_km["source_verdicts"]["kernel"], "unavailable")
+        self.assertEqual(diff_km["status"], "GAP_DETECTED")
+        self.assertFalse(diff_km["clean"])
+
+        # dmesg wrap
+        b_dm = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg="", dmesg=c["before_dmesg"]))
+        a_dm = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg="", dmesg=c["after_dmesg"]))
+        diff_dm = diff_fault_snapshots(b_dm, a_dm)
+        self._assert_valid_3state(diff_dm["source_verdicts"])
+        self.assertFalse(diff_dm["continuity"]["continuity_ok"])
+        self.assertEqual(diff_dm["continuity"]["discontinuity_reason"], "wrap")
+        self.assertTrue(diff_dm["continuity"]["wrap_detected"])
+        self.assertEqual(diff_dm["source_verdicts"]["kernel"], "unavailable")
+        self.assertFalse(diff_dm["clean"])
+
+    def test_case_2_sequence_and_timestamp_gap_kmsg_and_dmesg(self):
+        c = self.cases["sequence_or_timestamp_gap"]
+        # kmsg sequence gap (min_seq unchanged, internal sequence jump 201 -> 240)
+        b_km = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["before_kmsg"]))
+        a_km = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["after_kmsg"]))
+        diff_km = diff_fault_snapshots(b_km, a_km)
+        self._assert_valid_3state(diff_km["source_verdicts"])
+        self.assertFalse(diff_km["continuity"]["continuity_ok"])
+        self.assertEqual(diff_km["continuity"]["discontinuity_reason"], "gap")
+        self.assertFalse(diff_km["continuity"]["wrap_detected"])
+        self.assertTrue(diff_km["continuity"]["gap_detected"])
+        self.assertEqual(diff_km["source_verdicts"]["kernel"], "unavailable")
+        self.assertFalse(diff_km["clean"])
+
+        # dmesg dropped-messages gap
+        b_dm = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg="", dmesg=c["before_dmesg"]))
+        a_dm = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg="", dmesg=c["after_dmesg"]))
+        diff_dm = diff_fault_snapshots(b_dm, a_dm)
+        self._assert_valid_3state(diff_dm["source_verdicts"])
+        self.assertFalse(diff_dm["continuity"]["continuity_ok"])
+        self.assertEqual(diff_dm["continuity"]["discontinuity_reason"], "gap")
+        self.assertEqual(diff_dm["source_verdicts"]["kernel"], "unavailable")
+        self.assertFalse(diff_dm["clean"])
+
+    def test_case_3_device_reboot_via_boot_id_and_monotonic_clock_regression(self):
+        c = self.cases["device_reboot"]
+        # Reboot detected via boot_id change
+        b1 = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["before_boot_id"], kmsg=c["before_kmsg"]))
+        a1 = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["after_boot_id"], kmsg=c["after_kmsg"]))
+        diff1 = diff_fault_snapshots(b1, a1)
+        self._assert_valid_3state(diff1["source_verdicts"])
+        self.assertFalse(diff1["continuity"]["continuity_ok"])
+        self.assertEqual(diff1["continuity"]["discontinuity_reason"], "reboot")
+        self.assertTrue(diff1["continuity"]["reboot_detected"])
+        self.assertEqual(diff1["source_verdicts"]["kernel"], "unavailable")
+        self.assertFalse(diff1["clean"])
+
+        # Reboot detected via monotonic dmesg clock regression even when boot_id is unreadable ("")
+        b2 = capture_fault_snapshot(FakeFaultsAdb(boot_id="", kmsg="", dmesg=c["before_dmesg"]))
+        a2 = capture_fault_snapshot(FakeFaultsAdb(boot_id="", kmsg="", dmesg=c["after_dmesg"]))
+        diff2 = diff_fault_snapshots(b2, a2)
+        self._assert_valid_3state(diff2["source_verdicts"])
+        self.assertFalse(diff2["continuity"]["continuity_ok"])
+        self.assertEqual(diff2["continuity"]["discontinuity_reason"], "reboot")
+        self.assertTrue(diff2["continuity"]["reboot_detected"])
+        self.assertEqual(diff2["source_verdicts"]["kernel"], "unavailable")
+        self.assertFalse(diff2["clean"])
+
+    def test_case_4_clean_uninterrupted_window(self):
+        c = self.cases["clean_window"]
+        b = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["before_kmsg"]))
+        a = capture_fault_snapshot(FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["after_kmsg"]))
+        diff = diff_fault_snapshots(b, a, signatures=[EDGETPU_SIG_FIXTURE])
+        self._assert_valid_3state(diff["source_verdicts"])
+        self.assertTrue(diff["clean"])
+        self.assertEqual(diff["status"], "CLEAN")
+        self.assertTrue(diff["continuity"]["continuity_ok"])
+        self.assertIsNone(diff["continuity"]["discontinuity_reason"])
+        self.assertEqual(
+            diff["source_verdicts"],
+            {"kernel": "clean", "logcat": "clean", "dropbox": "clean", "pvr": "clean", "edgetpu": "clean"},
+        )
+
+    def test_case_5_unavailable_unrooted_kernel_source_never_reports_clean(self):
+        adb = FakeFaultsAdb(unrooted_deny=True)
+        b = capture_fault_snapshot(adb, signatures=[EDGETPU_SIG_FIXTURE])
+        a = capture_fault_snapshot(adb, signatures=[EDGETPU_SIG_FIXTURE])
+        self._assert_valid_3state(b["source_verdicts"])
+        self.assertEqual(b["source_verdicts"]["kernel"], "unavailable")
+        self.assertEqual(b["source_verdicts"]["pvr"], "unavailable")
+        self.assertEqual(b["source_verdicts"]["edgetpu"], "unavailable")
+        self.assertEqual(b["source_verdicts"]["logcat"], "clean")
+        self.assertEqual(b["source_verdicts"]["dropbox"], "clean")
+
+        diff = diff_fault_snapshots(b, a)
+        self._assert_valid_3state(diff["source_verdicts"])
+        self.assertEqual(diff["source_verdicts"]["kernel"], "unavailable")
+        self.assertEqual(diff["source_verdicts"]["pvr"], "unavailable")
+        self.assertEqual(diff["source_verdicts"]["edgetpu"], "unavailable")
+        self.assertFalse(diff["continuity"]["continuity_ok"])
+        self.assertEqual(diff["continuity"]["discontinuity_reason"], "unavailable")
+
+    def test_case_6_external_json_signature_matched_domain_fault_and_cli_flags(self):
+        c = self.cases["domain_signature_fault"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            extra_sig = tmp_p / "freesched_sigs.json"
+            extra_sig.write_text(
+                json.dumps(
+                    {
+                        "schema": "phonelab.fault-signatures.v1",
+                        "version": "0.3.0",
+                        "domain": "freesched",
+                        "signatures": [
+                            {
+                                "id": "freesched_deadline_miss",
+                                "source": "logcat",
+                                "pattern": "FreeSched:\\s+hard\\s+deadline\\s+violation",
+                                "severity": "error",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            extra_sha = hashlib.sha256(extra_sig.read_bytes()).hexdigest()
+
+            before_p = tmp_p / "before.json"
+            after_p = tmp_p / "after.json"
+
+            adb_before = FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["before_kmsg"])
+            with mock.patch("phonelab.__main__.Adb") as mock_adb_cls:
+                mock_adb_cls.return_value.resolve.return_value = adb_before
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc1 = cli_main(
+                        [
+                            "faults",
+                            "snapshot",
+                            "--signatures",
+                            str(EDGETPU_SIG_FIXTURE),
+                            "--signatures",
+                            str(extra_sig),
+                            "--out",
+                            str(before_p),
+                            "--json",
+                        ]
+                    )
+            self.assertEqual(rc1, 0)
+
+            adb_after = FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["after_kmsg"])
+            with mock.patch("phonelab.__main__.Adb") as mock_adb_cls:
+                mock_adb_cls.return_value.resolve.return_value = adb_after
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc2 = cli_main(["faults", "snapshot", "--out", str(after_p), "--json"])
+            self.assertEqual(rc2, 0)
+
+            # Evaluate repeatable --signatures on `faults diff`
+            diff_out = io.StringIO()
+            with contextlib.redirect_stdout(diff_out):
+                rc_diff = cli_main(
+                    [
+                        "faults",
+                        "diff",
+                        str(before_p),
+                        str(after_p),
+                        "--signatures",
+                        str(EDGETPU_SIG_FIXTURE),
+                        "--signatures",
+                        str(extra_sig),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_diff, 3)
+            payload = json.loads(diff_out.getvalue())
+            self.assertEqual(payload["status"], "FAULTS_DETECTED")
+            self.assertFalse(payload["clean"])
+            self.assertEqual(payload["source_verdicts"]["kernel"], "fault")
+            self.assertEqual(payload["source_verdicts"]["edgetpu"], "fault")
+            self.assertEqual(payload["domain_verdicts"]["edgetpu"], "fault")
+            self.assertEqual(payload["domain_verdicts"]["freesched"], "clean")
+            self.assertEqual(payload["signature_matches"]["counts_by_id"], {"edgetpu_fw_crash": 1})
+
+            recorded_tables = {t["domain"]: (t["version"], t["sha256"]) for t in payload["signature_tables"]}
+            self.assertEqual(recorded_tables["edgetpu"], ("1.2.0", self.sig_sha256))
+            self.assertEqual(recorded_tables["freesched"], ("0.3.0", extra_sha))
+
+            # Also verify `faults wrap --signatures ...`
+            wrap_adb = FakeFaultsAdb(boot_id=c["boot_id"], kmsg=c["before_kmsg"])
+            orig_shell = wrap_adb.shell
+
+            def mutating_shell(*args: str, timeout: float = 15) -> str:
+                if "run_ok" in " ".join(args):
+                    wrap_adb.kmsg = c["after_kmsg"]
+                    return "done\n"
+                return orig_shell(*args, timeout=timeout)
+
+            wrap_adb.shell = mutating_shell  # type: ignore[method-assign]
+            wrap_buf = io.StringIO()
+            with mock.patch("phonelab.__main__.Adb") as mock_adb_cls:
+                mock_adb_cls.return_value.resolve.return_value = wrap_adb
+                with contextlib.redirect_stdout(wrap_buf):
+                    rc_wrap = cli_main(
+                        ["faults", "wrap", "--signatures", str(EDGETPU_SIG_FIXTURE), "--json", "--", "run_ok"]
+                    )
+            self.assertEqual(rc_wrap, 3)
+            wrap_payload = json.loads(wrap_buf.getvalue())
+            self.assertFalse(wrap_payload["ok"])
+            self.assertEqual(wrap_payload["diff"]["domain_verdicts"]["edgetpu"], "fault")
+
+    def test_signature_loader_rejects_executable_fields_and_bad_regex(self):
+        with self.assertRaises(FaultsError) as ctx_code:
+            load_signature_table(
+                {
+                    "version": "1.0",
+                    "signatures": [{"id": "x", "source": "kernel", "regex": "foo", "callable": "os.system"}],
+                }
+            )
+        self.assertIn("forbidden", str(ctx_code.exception))
+
+        with self.assertRaises(FaultsError):
+            load_signature_table(
+                {
+                    "version": "1.0",
+                    "signatures": [{"id": "x", "source": "kernel", "regex": "[unclosed"}],
+                }
+            )
 
 
 if __name__ == "__main__":

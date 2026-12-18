@@ -1,0 +1,22 @@
+{
+  "schema": "phonelab.fault-signatures.v1",
+  "version": "1.2.0",
+  "domain": "edgetpu",
+  "signatures": [
+    {
+      "id": "edgetpu_fw_crash",
+      "source": "kernel",
+      "regex": "edgetpu.*(?:firmware\\s+crash|kcrashed|vii_timeout)",
+      "severity": "error",
+      "domain": "edgetpu",
+      "case_insensitive": true
+    },
+    {
+      "id": "edgetpu_runtime_abort",
+      "source": "logcat",
+      "pattern": "EdgeTpuDelegate:\\s+transport\\s+disconnected",
+      "severity": "error",
+      "domain": "edgetpu"
+    }
+  ]
+}
