@@ -80,6 +80,64 @@ class CliSubcommandsJsonTests(unittest.TestCase):
         self.assertNotIn(SYNTH_SER, out.getvalue())
         self.assertNotIn(SYNTH_WIFI, out.getvalue())
 
+    def test_devices_pool_includes_lock_state_and_host_and_lock_fallback(self):
+        rec_ssh = DeviceRecord(
+            model="Synth XL",
+            kind="physical",
+            transport="ssh",
+            codename="phone-linux",
+            product="phone-linux",
+            tag="synth-xl",
+            hardware_id="11223344",
+            lock_key="phone-linux",
+            host="workstation-a",
+            mode="ssh",
+            online=True,
+            transports=("ssh",),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            acquire_lock("phone-linux", owner="linux-ci", lock_dir=tmp, workload="kernel")
+            out = io.StringIO()
+            with mock.patch("phonelab.__main__.list_devices", return_value=[rec_ssh]):
+                with contextlib.redirect_stdout(out):
+                    rc = main(["devices", "--pool", "--lock-dir", tmp, "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["count"], 1)
+            item = payload["devices"][0]
+            self.assertEqual(item["host"], "workstation-a")
+            self.assertEqual(item["mode"], "ssh")
+            self.assertTrue(item["locked"])
+            self.assertEqual(item["lock_owner"], "linux-ci")
+            self.assertEqual(item["workload"], "kernel")
+
+            cfg_path = Path(tmp) / "pool.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "host": "workstation-a",
+                        "devices": [
+                            {
+                                "alias": "phone-linux",
+                                "mode": "ssh",
+                                "ssh_target": "root@192.0.2.99",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_out = io.StringIO()
+            with mock.patch("phonelab.__main__._resolve_adb", side_effect=AdbError("no adb")), \
+                 contextlib.redirect_stdout(st_out):
+                rc = main(["lock", "status", "--device", "phone-linux", "--pool-config", str(cfg_path), "--lock-dir", tmp, "--json"])
+            self.assertEqual(rc, 0)
+            st = json.loads(st_out.getvalue())
+            self.assertEqual(st["device"], "phone-linux")
+            self.assertEqual(st["host"], "workstation-a")
+            self.assertTrue(st["locked"])
+            self.assertNotIn("192.0.2.99", st_out.getvalue())
+
     def test_connect_json_redacts_targets(self):
         out = io.StringIO()
         with mock.patch("phonelab.__main__.connect_wireless", return_value={"ok": True, "target": "<serial>", "message": "connected to <serial>"}):

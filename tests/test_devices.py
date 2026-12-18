@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,8 +15,13 @@ from phonelab.devices import (
     connect_wireless,
     deduplicate_devices,
     enable_tcpip,
+    list_devices,
+    list_fastboot_devices,
+    load_pool_config,
     match_device,
     pair_wireless,
+    parse_fastboot_devices,
+    resolve_pool_lock_key,
 )
 
 SER_A = "SYNTHSERIALA001"
@@ -222,6 +229,146 @@ class WirelessHelpersTests(unittest.TestCase):
                 pair_wireless(PAIR_TARGET, code)
         self.assertNotIn(PAIR_TARGET, str(ctx.exception))
         self.assertNotIn(code, str(ctx.exception))
+
+
+class PoolAndFastbootTests(unittest.TestCase):
+    def test_parse_and_list_fastboot_devices_never_leak_serial(self):
+        fb_out = "SYNTHFB001\tfastboot\n\nignored line\nSYNTHFB002 recovery\n"
+        rows = parse_fastboot_devices(fb_out)
+        self.assertEqual(rows, [{"serial": "SYNTHFB001", "state": "fastboot"}])
+
+        def fake_run(argv, capture_output, text, timeout):
+            if argv[1:] == ["devices"]:
+                return SimpleNamespace(stdout=fb_out, stderr="", returncode=0)
+            if "getvar" in argv:
+                return SimpleNamespace(stdout="", stderr="(bootloader) product:fold-synth\n", returncode=0)
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+        with mock.patch("phonelab.devices.subprocess.run", side_effect=fake_run):
+            recs = list_fastboot_devices(host="workstation-a")
+        self.assertEqual(len(recs), 1)
+        pub = recs[0].to_public_dict()
+        self.assertEqual(pub["mode"], "fastboot")
+        self.assertEqual(pub["codename"], "fold-synth")
+        self.assertEqual(pub["lock_key"], "fold-synth")
+        self.assertEqual(pub["host"], "workstation-a")
+        self.assertTrue(pub["online"])
+        self.assertNotIn("SYNTHFB001", json.dumps(pub) + repr(recs[0]))
+
+    def test_load_pool_config_validation_and_symlink_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "pool.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "host": "workstation-a",
+                        "devices": [
+                            {
+                                "alias": "phone-linux",
+                                "model": "Synth Linux Phone",
+                                "codename": "phone-linux",
+                                "mode": "ssh",
+                                "ssh_target": "root@192.0.2.55",
+                                "ssh_strict_host_key_checking": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_pool_config(cfg_path)
+            self.assertEqual(cfg.host, "workstation-a")
+            self.assertEqual(len(cfg.devices), 1)
+            self.assertFalse(cfg.devices[0].ssh_strict_host_key_checking)
+            self.assertNotIn("192.0.2.55", repr(cfg.devices[0]))
+
+            link = root / "link.json"
+            link.symlink_to(cfg_path)
+            with self.assertRaises(AdbError):
+                load_pool_config(link)
+
+            bad_cfg = root / "bad.json"
+            bad_cfg.write_text(
+                json.dumps({"devices": [{"alias": "bad", "mode": "ssh", "ssh_target": "-oProxyCommand=id"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AdbError):
+                load_pool_config(bad_cfg)
+
+    def test_list_devices_merges_adb_fastboot_and_ssh_without_leaking_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "pool.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "host": "workstation-a",
+                        "devices": [
+                            {
+                                "alias": "phone-linux",
+                                "model": "Synth XL",
+                                "codename": "phone-linux",
+                                "mode": "ssh",
+                                "ssh_target": "root@192.0.2.42",
+                            },
+                            {
+                                "alias": "phone-adb",
+                                "model": "Synth ADB",
+                                "codename": "phone-adb",
+                                "mode": "ssh",
+                                "ssh_target": "root@192.0.2.43",
+                            },
+                            {
+                                "alias": "phone-fb",
+                                "model": "Synth Fold",
+                                "codename": "phone-fb",
+                                "mode": "fastboot",
+                                "serial": "SYNTHFB009",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            adb_stdout = (
+                "List of devices attached\n"
+                "SYNTHADB001 device usb:0-1 product:phone-adb model:Synth_ADB device:phone-adb transport_id:1\n"
+            )
+
+            def fake_run(argv, capture_output, text, timeout):
+                if argv[0] == "fastboot" and argv[1:] == ["devices"]:
+                    return SimpleNamespace(stdout="SYNTHFB009\tfastboot\n", stderr="", returncode=0)
+                if argv[0] == "fastboot" and "getvar" in argv:
+                    return SimpleNamespace(stdout="", stderr="product: phone-fb\n", returncode=0)
+                if argv[0] == "ssh":
+                    return SimpleNamespace(stdout="", stderr="", returncode=0)
+                return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+            with mock.patch("phonelab.devices.Adb._run", return_value=SimpleNamespace(stdout=adb_stdout, stderr="", returncode=0)), \
+                 mock.patch("phonelab.devices.subprocess.run", side_effect=fake_run):
+                recs = list_devices(
+                    include_fastboot=True,
+                    include_pool=True,
+                    pool_config=cfg_path,
+                )
+
+            by_key = {r.lock_key: r for r in recs}
+            self.assertEqual(set(by_key), {"phone-adb", "phone-fb", "phone-linux"})
+            self.assertEqual(by_key["phone-adb"].mode, "adb")
+            self.assertEqual(by_key["phone-adb"].transports, ("usb",))
+            self.assertEqual(by_key["phone-fb"].mode, "fastboot")
+            self.assertEqual(by_key["phone-fb"].model, "Synth Fold")
+            self.assertEqual(by_key["phone-linux"].mode, "ssh")
+            self.assertTrue(by_key["phone-linux"].online)
+            self.assertEqual(by_key["phone-linux"].host, "workstation-a")
+
+            dumped = json.dumps([r.to_public_dict() for r in recs])
+            for secret in ("SYNTHADB001", "SYNTHFB009", "192.0.2.42", "192.0.2.43"):
+                self.assertNotIn(secret, dumped)
+
+            self.assertEqual(resolve_pool_lock_key("phone-linux", pool_config=cfg_path), "phone-linux")
+            self.assertEqual(resolve_pool_lock_key("Synth Fold", pool_config=cfg_path), "phone-fb")
 
 
 if __name__ == "__main__":
