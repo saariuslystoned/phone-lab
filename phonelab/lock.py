@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
-from .adb import device_tag, redact_text
+from .adb import AdbError, device_tag, redact_text
 
 LOCK_EXIT_CODE = 4
 LOCK_SCHEMA = "smoky.device-lock.v1"
@@ -25,7 +25,7 @@ ACCEPTED_SCHEMAS = ("smoky.device-lock.v1", "phone-lab.device-lock.v1")
 DEFAULT_TTL_S = 1800.0
 _UI_PROCESSES = ("dolphin", "winlator", "egggame")
 DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", *_UI_PROCESSES)
-_UI_INPUT_COMMANDS = {"tap", "drag", "swipe", "key", "dismiss-modals"}
+_UI_COMMANDS = {"tap", "double-tap", "drag", "swipe", "key", "dismiss-modals", "force-stop"}
 
 _KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -992,7 +992,7 @@ def device_guard(
     - Reuses a live lock already held by `owner` without releasing it on exit.
     - Otherwise acquires a lock for this guard and releases it on exit.
     - Holds `LOCK_SH` on `.<device>.exec.lock` for the duration of the guarded block.
-    - Checks busy processes; only input under a matching live lease may drive a running UI workload.
+    - Only a matching live lease may drive or stop a running UI workload.
     """
     if no_lock:
         yield None
@@ -1049,9 +1049,12 @@ def device_guard(
             raise LockError(f"device {key} has an exclusive execution lock", reason="locked") from None
 
         if check_busy:
-            busy = check_busy_processes(adb, patterns=busy_patterns)
+            try:
+                busy = check_busy_processes(adb, patterns=busy_patterns)
+            except AdbError as exc:
+                raise LockError(f"busy process check failed: {exc}", reason="busy_check_failed") from None
             # A newly supplied owner name alone is not a lease. Never exempt compute jobs.
-            if not acquired_by_guard and command in _UI_INPUT_COMMANDS:
+            if not acquired_by_guard and command in _UI_COMMANDS:
                 busy = [name for name in busy if name not in _UI_PROCESSES]
             if busy:
                 raise LockError(

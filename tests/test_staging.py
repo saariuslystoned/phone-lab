@@ -13,7 +13,9 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
+from phonelab.__main__ import main
 from phonelab.adb import AdbError
 from phonelab.staging import (
     StagingError,
@@ -22,6 +24,7 @@ from phonelab.staging import (
     check_maps,
     handle_staging_cli,
     register_staging_cli,
+    rm_staged,
     scan_archive_elf_alignment,
     stage_driver,
     verify_installed_apk,
@@ -125,7 +128,7 @@ class FakeAdb:
                     self.files[f"/data/data/{args[1]}/files/{Path(remote_path).name.split('_', 3)[-1]}"] = data
             return ""
         if args[0] == "rm":
-            for target in args[2:]:
+            for target in args[1:]:
                 self.files.pop(target, None)
             return ""
         if args[0] == "pidof":
@@ -315,6 +318,111 @@ class StagingUnitTests(unittest.TestCase):
             rc = handle_staging_cli(args, adb)
         self.assertEqual(rc, 0)
         self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+
+class FileCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.local = self.root / "driver.so"
+        self.data = make_elf(2, [16384])
+        self.local.write_bytes(self.data)
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        self.remote = "/sdcard/Download/driver.so"
+        self.adb = FakeAdb()
+        self.adb.tag = "test-device"
+        self.enterContext(patch("phonelab.__main__._resolve_adb", return_value=self.adb))
+
+    def cli(self, *args, status=0):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = main([*args, "--lock-dir", str(self.root / "locks"), "--json"])
+        self.assertEqual(rc, status, out.getvalue())
+        self.assertNotIn(self.adb.serial, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["ok"], rc == 0)
+        return result
+
+    def test_pin_fails_before_push_for_invalid_mismatched_or_disabled_verification(self):
+        cmd = ("stage-driver", str(self.local), "--expected-sha256")
+        for invalid in ("", "b" * 63, "a" * 65, "x" * 64, " " + self.sha):
+            self.assertEqual(self.cli(*cmd, invalid, status=1)["code"], "INVALID_SHA256")
+        self.assertEqual(self.cli(*cmd, "b" * 64, status=1)["code"], "SHA256_MISMATCH")
+        self.cli(*cmd, self.sha, "--no-verify-sha256", status=1)
+        self.assertEqual(self.adb.push_calls, [])
+
+    def test_pin_aliases_verify_final_download_and_run_as_targets(self):
+        for dest, flag in (("download", "--expected-sha256"), ("run-as", "--verified-sha256")):
+            cmd = ("stage-driver", str(self.local), "--dest", dest, "--package", "com.example.app", flag, self.sha.upper())
+            result = self.cli(*cmd)
+            self.assertTrue(result["verified_sha256"])
+            self.assertEqual(result["expected_sha256"], self.sha)
+            self.assertEqual(result["remote_sha256"], self.sha)
+            self.adb.sha_overrides[result["remote_path"]] = "d" * 64
+            self.assertEqual(self.cli(*cmd, status=1)["code"], "SHA256_MISMATCH")
+            self.assertFalse(any(path.startswith("/data/local/tmp/") for path in self.adb.files))
+
+    def test_pinned_push_does_not_reopen_replaced_source(self):
+        def push(local, remote):
+            self.local.write_bytes(b"replacement")
+            self.adb.files[remote] = Path(local).read_bytes()
+
+        self.adb.push = push
+        stage_driver(self.adb, self.local, expected_sha256=self.sha)
+        self.assertEqual(self.adb.files[self.remote], self.data)
+
+    def test_pull_reports_binary_digest_and_preserves_existing_copy_on_failure(self):
+        dest = self.root / "copy"
+        remote = "/sdcard/Download/test file.zip"
+
+        def transfer(argv, timeout):
+            self.assertEqual(argv[:-1], self.adb._prefix() + ["pull", remote])
+            Path(argv[-1]).write_bytes(self.data)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(self.adb, "_run", side_effect=transfer):
+            result = self.cli("pull", remote, str(dest))
+        self.assertIn(("test", "-f", f"'{remote}'"), self.adb.calls)
+        self.assertEqual(result["bytes"], len(self.data))
+        self.assertEqual(result["sha256"], self.sha)
+        self.assertEqual(dest.read_bytes(), self.data)
+        for rc in (0, 1):  # Even a zero exit without a fresh file must fail.
+            with patch.object(self.adb, "_run", return_value=subprocess.CompletedProcess([], rc)):
+                self.cli("pull", remote, str(dest), status=1)
+            self.assertEqual(dest.read_bytes(), self.data)
+        with patch.object(self.adb, "_run") as run:
+            self.cli("pull", "relative/file", str(dest), status=1)
+            run.assert_not_called()
+
+    def test_rm_staged_rejects_unsafe_paths_before_shell(self):
+        for path in ("/data/local/tmp/a", "/sdcard/Downloads/a", "/sdcard/Download/../a",
+                     "/sdcard/Download/", "/sdcard/Download//a", "/sdcard/Download/.",
+                     "./driver.so", self.remote + "/a", self.remote + "..zip", self.remote + "\n",
+                     self.remote + "*", self.remote + "?", self.remote + "[1]", self.remote + ";id"):
+            with self.subTest(path=path), self.assertRaises(StagingError):
+                rm_staged(self.adb, path)
+        with self.assertRaises(StagingError):
+            rm_staged(self.adb, self.remote, expected_sha256="")
+        self.assertEqual(self.adb.calls, [])
+
+    def test_rm_staged_only_removes_after_successful_checks(self):
+        cmd = ("rm-staged", self.remote, "--expected-sha256")
+        self.adb.files[self.remote] = self.data
+        self.assertEqual(self.cli(*cmd, "f" * 64, status=1)["code"], "SHA256_MISMATCH")
+        self.adb.sha_overrides[self.remote] = "invalid " + self.sha
+        self.cli(*cmd, self.sha, status=1)
+        self.assertNotIn("rm", [args[0] for args in self.adb.calls])
+        self.adb.sha_overrides.clear()
+        self.assertEqual(self.cli(*cmd, self.sha.upper())["sha256"], self.sha)
+        self.assertEqual(self.adb.calls[-2:], [("sha256sum", self.remote), ("rm", self.remote)])
+        self.assertNotIn(self.remote, self.adb.files)
+        self.adb.files[self.remote] = self.data
+        self.cli("rm-staged", self.remote)
+        self.assertEqual(self.adb.calls[-1], ("rm", self.remote))
+        with patch.object(self.adb, "shell", side_effect=AdbError("not a regular file")) as shell:
+            with self.assertRaises(AdbError):
+                rm_staged(self.adb, self.remote)
+            self.assertEqual(shell.call_count, 1)
+            self.assertIn("-L", shell.call_args.args)
 
 
 if __name__ == "__main__":

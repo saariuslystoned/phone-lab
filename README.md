@@ -64,16 +64,34 @@ python3 -m phonelab trail replay my-trail.json --app com.example.app
 ```
 
 To drive a busy UI app, acquire a lock **before launching**, then pass the same
-`--lock-owner` to `tap`, `drag`, `swipe`, `key`, or `dismiss-modals`. This keeps
-other operators out and still blocks busy compute jobs. New CLI locks track the
+`--owner` (alias `--lock-owner`) to `tap`, `double-tap`, `drag`, `swipe`, `key`,
+`dismiss-modals`, or `force-stop`. An owner name alone does not bypass the busy
+check. Compute jobs still block input, and file operations still require an
+idle device. New CLI locks track the
 parent process; use `--pid` for a longer-lived holder if the shell is temporary.
 
 ```bash
 phonelab lock acquire --owner ui-session
-phonelab launch com.example.app --lock-owner ui-session
-phonelab tap --pct 0.5,0.45 --lock-owner ui-session
+phonelab stage-driver driver.zip --expected-sha256 "$SHA256" --owner ui-session
+phonelab launch com.example.app --owner ui-session
+phonelab double-tap 120 240 --interval-ms 80 --owner ui-session
+phonelab key KEYCODE_A --hold-ms 750 --owner ui-session
+phonelab force-stop com.example.app --owner ui-session
+phonelab pull /sdcard/Download/result.txt ./result.txt --owner ui-session --json
+phonelab rm-staged /sdcard/Download/driver.zip --expected-sha256 "$SHA256" --owner ui-session
 phonelab lock release --owner ui-session
 ```
+
+- Double taps default to an 80 ms device-side delay. Timed keys require
+  `input help` to advertise `keyevent --duration` (no root); unsupported
+  devices fail rather than substitute a fixed long press. `force-stop` checks
+  `ps` for remaining package and `:service` processes.
+- Set `SHA256` to the trusted 64-hex digest. `stage-driver --expected-sha256`
+  (alias `--verified-sha256`) checks before push and again at the destination.
+  A pin cannot be combined with `--no-verify-sha256`.
+- `pull` replaces the local file on success and reports `bytes` and `sha256`.
+  `rm-staged` accepts only a single literal filename under `/sdcard/Download/`;
+  use its optional digest check to avoid removing a different version.
 
 ### Visual proof, zero-a11y driving, and driver staging (Tier 1 & Tier 2)
 
