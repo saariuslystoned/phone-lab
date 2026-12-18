@@ -1,4 +1,4 @@
-"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | capture | record | ssim | tree | marks | tap | drag | swipe | key | launch | dismiss-modals | stage-driver | check-maps | verify-apk | serve | cua demo | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,7 @@ from .capture import handle_capture_cli, register_capture_cli
 from .devices import connect_wireless, enable_tcpip, list_devices, pair_wireless
 from .displays import inventory, resolve_display, to_json
 from .driving import (
+    DRIVING_COMMANDS,
     DriveError,
     handle_driving_cli,
     register_driving_cli,
@@ -244,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--wireless", action="store_true",
                         help="prefer wireless ADB transport when a device is attached over both USB and Wi-Fi")
     device.add_argument("--json", action="store_true", help="emit structured JSON output")
-    device.add_argument("--lock-owner", help="cooperative device lock owner identity")
+    device.add_argument("--lock-owner", "--owner", help="cooperative device lock owner identity")
     device.add_argument("--lock-dir", help="override cooperative device lock directory")
     device.add_argument("--no-lock", action="store_true", help="skip cooperative device lock and busy-process guard")
 
@@ -263,7 +264,6 @@ def build_parser() -> argparse.ArgumentParser:
     lck_status.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     lck_acq = lck_sub.add_parser("acquire", help="acquire a cooperative device lock", parents=[device])
-    lck_acq.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
     lck_acq.add_argument("--workload", help="optional workload domain (e.g. gpu, edgetpu, freesched)")
     lck_acq.add_argument("--pid", type=int, help="holder PID to monitor on this host (new locks default to parent PID)")
@@ -272,13 +272,11 @@ def build_parser() -> argparse.ArgumentParser:
     lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     lck_ren = lck_sub.add_parser("renew", help="renew an existing cooperative device lock", parents=[device])
-    lck_ren.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_ren.add_argument("--ttl", type=float, default=1800.0, help="new TTL in seconds (default 1800)")
     lck_ren.add_argument("--workload", help="optional updated workload label")
     lck_ren.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     lck_rel = lck_sub.add_parser("release", help="release a cooperative device lock", parents=[device])
-    lck_rel.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_rel.add_argument("--force", action="store_true", help="release even if owned by another owner")
     lck_rel.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
@@ -287,7 +285,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="reconcile stale holder / dirty-device state and clear quarantine",
         parents=[device],
     )
-    lck_rec.add_argument("--owner", help="reconciling operator/agent identity (defaults to --lock-owner)")
     lck_rec.add_argument("--reason", required=True, help="reconciliation verification note")
     lck_rec.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
@@ -490,7 +487,7 @@ def _handle_lock(args: argparse.Namespace) -> int:
     except AdbError as exc:
         return _emit_error(args, str(exc), code=2, adb=adb)
 
-    owner = getattr(args, "owner", None) or getattr(args, "lock_owner", None)
+    owner = args.lock_owner
     lock_dir = getattr(args, "lock_dir", None)
     try:
         if args.lock_command == "status":
@@ -624,7 +621,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_capture_cli(args, adb, device_dir)
     if args.command == "record":
         return handle_record_cli(args, adb, device_dir)
-    if args.command in ("drag", "swipe", "key", "launch", "dismiss-modals"):
+    if args.command in DRIVING_COMMANDS or args.command in ("stage-driver", "pull", "rm-staged"):
+        handler = handle_driving_cli if args.command in DRIVING_COMMANDS else handle_staging_cli
         try:
             with device_guard(
                 adb,
@@ -633,23 +631,8 @@ def main(argv: list[str] | None = None) -> int:
                 command=args.command,
                 no_lock=args.no_lock,
             ):
-                driving_rc = handle_driving_cli(args, adb, device_dir)
-                if driving_rc is not None:
-                    return driving_rc
-        except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
-    if args.command == "stage-driver":
-        try:
-            with device_guard(
-                adb,
-                owner=args.lock_owner,
-                lock_dir=args.lock_dir,
-                command="stage-driver",
-                no_lock=args.no_lock,
-            ):
-                staging_rc = handle_staging_cli(args, adb, device_dir)
-                if staging_rc is not None:
-                    return staging_rc
+                rc = handler(args, adb, device_dir)
+                return rc if rc is not None else 2
         except LockError as exc:
             return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
     staging_rc = handle_staging_cli(args, adb, device_dir)

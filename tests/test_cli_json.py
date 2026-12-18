@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from phonelab.__main__ import build_parser, main
-from phonelab.adb import Adb
+from phonelab.adb import Adb, AdbError
 from phonelab.devices import DeviceRecord
 from phonelab.displays import Display
 from phonelab.lock import acquire_lock, lock_status
@@ -284,6 +284,97 @@ class CliSubcommandsJsonTests(unittest.TestCase):
 
             # Ensure the foreign lock is still intact
             self.assertTrue(lock_status("rango", lock_dir=tmp)["locked"])
+
+
+class AppControlTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.adb = _resolved_adb()
+        self.adb._run = mock.Mock(side_effect=AssertionError("unexpected transfer"))
+        self.busy = "u0_a1 42 S com.example.winlator\n"
+        self.help = "  keyevent [--longpress|--duration <ms>] <keycode>\n"
+        self.ps = " PID NAME\n  1 init\n  12 com.example.winlator2\n"
+        self.adb.shell = mock.Mock(side_effect=self.shell)
+        self.enterContext(mock.patch("phonelab.__main__._resolve_adb", return_value=self.adb))
+        disp = Display("0", "local:0", "Built-in", "physical", 0, 1080, 1920, "ON", None, 60, "human")
+        for module in ("phonelab.__main__", "phonelab.driving"):
+            self.enterContext(mock.patch(f"{module}.inventory", return_value=[disp]))
+
+    def shell(self, *args, **kwargs):
+        return {("ps", "-A"): self.busy, ("input", "help"): self.help,
+                ("ps", "-A", "-o", "PID,NAME"): self.ps}.get(args, "")
+
+    def cli(self, *args, status=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main([*args, "--lock-dir", self.tmp, "--json"])
+        self.assertEqual(rc, status, out.getvalue())
+        self.assertNotIn(SYNTH_SER, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["ok"], rc == 0)
+        return result
+
+    def test_busy_input_and_stop_require_existing_matching_lease(self):
+        commands = [("tap", "--xy", "1,2"), ("swipe", "1", "2", "3", "4"), ("key", "4"),
+                    ("double-tap", "10", "20"), ("key", "KEYCODE_A", "--hold-ms", "750"),
+                    ("force-stop", "com.example.winlator")]
+        files = [("pull", "/sdcard/file", "copy"), ("rm-staged", "/sdcard/Download/file")]
+        for cmd in commands + files:
+            self.assertEqual(self.cli(*cmd, "--owner", "pilot", status=4)["reason"], "busy")
+        self.assertFalse(lock_status("rango", lock_dir=self.tmp)["locked"])
+        lease = acquire_lock("rango", owner="pilot", lock_dir=self.tmp)
+        for cmd in commands + files:
+            self.assertEqual(self.cli(*cmd, "--owner", "other", status=4)["reason"], "locked")
+            self.assertEqual(self.cli(*cmd, status=4)["reason"], "locked")
+        self.assertTrue(all(c.args == ("ps", "-A") for c in self.adb.shell.call_args_list))
+        for cmd in commands:
+            self.assertEqual(self.cli(*cmd, "--owner", "pilot")["action"], cmd[0])
+        self.busy += "shell 78 R llama-server\n"
+        for cmd in commands:
+            self.assertEqual(self.cli(*cmd, "--owner", "pilot", status=4)["reason"], "busy")
+        self.assertEqual(lock_status("rango", lock_dir=self.tmp)["lock"]["lease_id"], lease["lease_id"])
+
+    def test_failed_busy_probe_does_not_send_input(self):
+        self.adb.shell.side_effect = AdbError(f"probe failed on {SYNTH_SER}")
+        self.assertEqual(self.cli("double-tap", "1", "2", status=4)["reason"], "busy_check_failed")
+        self.adb.shell.assert_called_once_with("ps", "-A")
+
+    def test_double_tap_uses_one_device_shell_and_checks_coordinates(self):
+        acquire_lock("rango", owner="pilot", lock_dir=self.tmp)
+        for interval, opts in ((80, []), (125, ["--interval-ms", "125"])):
+            result = self.cli("double-tap", "10", "20", "--lock-owner", "pilot", *opts)
+            self.assertEqual(result["interval_ms"], interval)
+            tap = ("input", "-d", "0", "tap", "10", "20")
+            self.assertEqual(self.adb.shell.call_args.args,
+                             (*tap, "&&", "sleep", f"{interval / 1000:.3f}", "&&", *tap))
+        self.adb.shell.reset_mock()
+        for args in (("1080", "0"), ("1", "2", "--interval-ms", "-1")):
+            self.cli("double-tap", *args, "--owner", "pilot", status=1)
+        self.assertTrue(all(c.args == ("ps", "-A") for c in self.adb.shell.call_args_list))
+
+    def test_timed_key_requires_duration_support_and_valid_arguments(self):
+        self.busy = ""
+        result = self.cli("key", "KEYCODE_A", "--hold-ms", "20000")
+        self.assertEqual(result["hold_ms"], 20000)
+        self.adb.shell.assert_called_with("input", "-d", "0", "keyevent", "--duration", "20000", "KEYCODE_A", timeout=35)
+        self.adb.shell.reset_mock()
+        self.help = "keyevent [--longpress] <key>\nswipe --duration"
+        self.assertIn("--duration", self.cli("key", "4", "--hold-ms", "100", status=1)["error"])
+        for key, duration in (("4", "0"), ("4", "-1"), ("4", "60001"), ("A;id", "1")):
+            self.cli("key", key, "--hold-ms", duration, status=1)
+        self.assertFalse(any("keyevent" in c.args for c in self.adb.shell.call_args_list))
+
+    def test_force_stop_checks_package_and_process_list(self):
+        self.busy = ""
+        pkg = "com.example.winlator"
+        self.cli("force-stop", pkg + ";id", status=1)
+        self.adb.shell.assert_called_once_with("ps", "-A")
+        self.assertEqual(self.cli("force-stop", pkg)["pids"], [])
+        self.assertEqual(self.adb.shell.call_args_list[-2].args, ("am", "force-stop", pkg))
+        for self.ps in ("", "PID NAME", "bad data", "PID NAME\n? init", f"PID NAME\n42 {pkg}", f"PID NAME\n54 {pkg}:svc"):
+            self.cli("force-stop", pkg, status=1)
+        self.adb.shell.side_effect = ["", "", AdbError("ps failed")]
+        self.assertIn("ps failed", self.cli("force-stop", pkg, status=1)["error"])
 
 
 if __name__ == "__main__":

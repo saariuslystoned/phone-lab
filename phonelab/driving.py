@@ -17,6 +17,8 @@ from .refs import assign_refs, tap_point
 from .trails import PACKAGE_RE
 from .uiautomator import UiautomatorError, dump_uiautomator_tree
 
+DRIVING_COMMANDS = ("double-tap", "drag", "swipe", "key", "launch", "force-stop", "dismiss-modals")
+
 _COORD_PAIR_RE = re.compile(r"^\s*(-?\d+)\s*[,xX]\s*(-?\d+)\s*$")
 _PCT_PAIR_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$")
 
@@ -155,6 +157,20 @@ def tap_xy(adb: Any, x: int, y: int, *, logical_id: int = 0) -> dict[str, Any]:
     return {"ok": True, "action": "tap", "display_id": lid, "x": ix, "y": iy}
 
 
+def double_tap_xy(
+    adb: Adb, x: int, y: int, *, interval_ms: int = 80, logical_id: int = 0,
+) -> dict[str, Any]:
+    """Keep both taps and the delay in one device shell to avoid a host round trip."""
+    lid = _validate_logical_id(logical_id)
+    x, y = parse_xy((x, y))
+    if not 0 <= interval_ms <= 60_000:
+        raise DriveError("interval_ms must be between 0 and 60000")
+    tap = ("-d", str(lid), "tap", str(x), str(y))
+    _run_input(adb, *tap, "&&", "sleep", f"{interval_ms / 1000:.3f}", "&&", "input", *tap,
+               timeout=15 + interval_ms / 1000)
+    return {"ok": True, "action": "double-tap", "display_id": lid, "x": x, "y": y, "interval_ms": interval_ms}
+
+
 def swipe_xy(
     adb: Any,
     x1: int,
@@ -207,14 +223,49 @@ def drag_xy(
     }
 
 
-def send_key(adb: Any, keycode: str | int, *, logical_id: int = 0) -> dict[str, Any]:
-    """Send a keyevent to `logical_id` via `input -d <logical_id> keyevent <keycode>`."""
+def send_key(
+    adb: Any, keycode: str | int, *, logical_id: int = 0, hold_ms: int | None = None,
+) -> dict[str, Any]:
+    """Send a keyevent, optionally held by Android for a specific duration."""
     lid = _validate_logical_id(logical_id)
     code = str(keycode).strip()
-    if not code or any(ch.isspace() for ch in code):
+    if not re.fullmatch(r"[A-Za-z0-9_]+", code):
         raise DriveError(f"invalid keycode: {keycode!r}")
-    _run_input(adb, "-d", str(lid), "keyevent", code)
-    return {"ok": True, "action": "key", "display_id": lid, "keycode": code}
+    result = {"ok": True, "action": "key", "display_id": lid, "keycode": code}
+    if hold_ms is None:
+        _run_input(adb, "-d", str(lid), "keyevent", code)
+    else:
+        if not 1 <= hold_ms <= 60_000:
+            raise DriveError("hold_ms must be between 1 and 60000")
+        # Older input implementations may interpret an unknown option as another key.
+        if not re.search(r"(?m)^\s*keyevent\b[^\n]*--duration\b", _run_input(adb, "help")):
+            raise DriveError("this device does not advertise input keyevent --duration")
+        _run_input(adb, "-d", str(lid), "keyevent", "--duration", str(hold_ms), code,
+                   timeout=15 + hold_ms / 1000)
+        result["hold_ms"] = hold_ms
+    return result
+
+
+def force_stop(adb: Adb, package: str) -> dict[str, Any]:
+    """Verify both the package process and its private :service processes are gone."""
+    if not PACKAGE_RE.fullmatch(package):
+        raise DriveError(f"invalid package name: {package!r}")
+    if adb.shell("am", "force-stop", package).strip():
+        raise DriveError(f"unexpected am force-stop output for {package}")
+    # pidof exits nonzero on no match, which would be ambiguous with an ADB failure.
+    lines = adb.shell("ps", "-A", "-o", "PID,NAME").strip().splitlines()
+    if len(lines) < 2 or lines[0].split() != ["PID", "NAME"]:
+        raise DriveError("cannot verify force-stop: missing process list")
+    pids = []
+    for line in lines[1:]:
+        fields = line.split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
+            raise DriveError("cannot verify force-stop: malformed process list")
+        if fields[1].partition(":")[0] == package:
+            pids.append(int(fields[0]))
+    if pids:
+        raise DriveError(f"{package} still running after force-stop: PIDs {pids}")
+    return {"ok": True, "action": "force-stop", "package": package, "pids": pids}
 
 
 def parse_am_start_error(output: str | None, package: str, activity: str | None = None) -> str | None:
@@ -581,7 +632,18 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
 
 
 def register_driving_cli(subparsers: Any, device_parent: argparse.ArgumentParser) -> None:
-    """Register `drag`, `swipe`, `key`, `launch`, `dismiss-modals` CLI subcommands."""
+    """Register input and app control commands."""
+    tp = subparsers.add_parser("double-tap", help="tap twice at the same pixel", parents=[device_parent])
+    tp.add_argument("x", type=int)
+    tp.add_argument("y", type=int)
+    tp.add_argument("--interval-ms", type=int, default=80, help="delay between taps in ms (default 80)")
+    tp.add_argument("--display", help="display selector or logical id")
+    _add_json_flag(tp)
+
+    fp = subparsers.add_parser("force-stop", help="stop an app and verify process exit", parents=[device_parent])
+    fp.add_argument("package", help="Android package name")
+    _add_json_flag(fp)
+
     for cmd_name, help_text, default_dur in (
         ("drag", "drag from (x1,y1) to (x2,y2) via `input -d`", 500),
         ("swipe", "swipe from (x1,y1) to (x2,y2) via `input -d`", 300),
@@ -601,6 +663,7 @@ def register_driving_cli(subparsers: Any, device_parent: argparse.ArgumentParser
     kp = subparsers.add_parser("key", help="send keyevent via `input -d`", parents=[device_parent])
     kp.add_argument("keycode", help="Android keycode (e.g. KEYCODE_BACK, KEYCODE_HOME, 4)")
     kp.add_argument("--display", help="display selector: 'active', 'cover', 'inner', 'agent', or logical id")
+    kp.add_argument("--hold-ms", type=int, help="hold for 1–60000 ms (requires input keyevent --duration)")
     _add_json_flag(kp)
 
     lp = subparsers.add_parser("launch", help="launch an app or activity with `am start` diagnostics", parents=[device_parent])
@@ -622,16 +685,23 @@ def register_driving_cli(subparsers: Any, device_parent: argparse.ArgumentParser
 
 
 def handle_driving_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | None = None) -> int | None:
-    """Handle `drag`, `swipe`, `key`, `launch`, `dismiss-modals`; returns exit code or `None` if unhandled."""
+    """Handle input and app control commands, returning None if unhandled."""
     cmd = getattr(args, "command", None)
-    if cmd not in ("drag", "swipe", "key", "launch", "dismiss-modals"):
+    if cmd not in DRIVING_COMMANDS:
         return None
 
     try:
+        if cmd == "force-stop":
+            res = force_stop(adb, args.package)
+            print(adb.redact(json.dumps(res, indent=2)))
+            return 0
         target_display = _resolve_target_display(adb, selector=getattr(args, "display", None))
         lid = int(target_display.logical_id)  # type: ignore[arg-type]
 
-        if cmd == "drag":
+        if cmd == "double-tap":
+            x, y = resolve_coordinates(target_display, xy=(args.x, args.y))
+            res = double_tap_xy(adb, x, y, interval_ms=args.interval_ms, logical_id=lid)
+        elif cmd == "drag":
             p1, p2 = _parse_two_points_from_args(args, target_display)
             res = drag_xy(
                 adb, p1[0], p1[1], p2[0], p2[1],
@@ -642,7 +712,7 @@ def handle_driving_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | No
             p1, p2 = _parse_two_points_from_args(args, target_display)
             res = swipe_xy(adb, p1[0], p1[1], p2[0], p2[1], duration_ms=args.duration, logical_id=lid)
         elif cmd == "key":
-            res = send_key(adb, args.keycode, logical_id=lid)
+            res = send_key(adb, args.keycode, logical_id=lid, hold_ms=args.hold_ms)
         elif cmd == "launch":
             extras = _parse_extras(args)
             res = launch_activity(

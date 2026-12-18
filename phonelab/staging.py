@@ -10,6 +10,7 @@ import shlex
 import stat
 import struct
 import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -181,11 +182,28 @@ def _adb_push(adb: Any, local_path: Path, remote_path: str, timeout: float = 60.
         raise StagingError(adb.redact(f"adb push failed: {detail}"))
 
 
+def _expected_digest(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise StagingError("expected SHA-256 must be 64 hex characters", code="INVALID_SHA256")
+    return value.lower()
+
+
 def _parse_sha256_output(output: str) -> str:
-    for token in output.strip().split():
-        if len(token) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in token):
-            return token.lower()
-    raise StagingError(f"could not parse sha256sum output: {output.strip()[:120]!r}")
+    lines = output.strip().splitlines()
+    if len(lines) == 1:
+        digest = lines[0].split()[0]
+        if re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return digest.lower()
+    raise StagingError("could not parse sha256sum output")
+
+
+def _check_digest(actual: str, expected: str, path: str | Path) -> None:
+    if actual != expected:
+        raise StagingError(
+            f"sha256 mismatch at {path}: expected {expected}, got {actual}", code="SHA256_MISMATCH",
+        )
 
 
 def verify_installed_apk(
@@ -259,15 +277,31 @@ def stage_driver(
     remote_name: str | None = None,
     check_16k: bool = True,
     verify_sha256: bool = True,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Stage a `.so`, `.apk`, or `.adpkg.zip` driver with 16 KiB ELF check, SHA-256 verify, and `/data/local/tmp/` cleanup."""
+    expected = _expected_digest(expected_sha256)
+    if expected and not verify_sha256:
+        raise StagingError("a pinned digest cannot be combined with --no-verify-sha256")
     local = Path(local_path)
     if not local.is_file():
         raise StagingError(f"local artifact not found: {local}")
 
     raw_bytes = local.read_bytes()
     local_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected:
+        _check_digest(local_sha256, expected, local)
     rname = _validate_remote_name(remote_name or local.name)
+
+    def push(target: str) -> None:
+        if not expected:
+            _adb_push(adb, local, target)
+            return
+        # Push the exact bytes checked above, even if the source path is replaced.
+        with tempfile.NamedTemporaryFile() as snapshot:
+            snapshot.write(raw_bytes)
+            snapshot.flush()
+            _adb_push(adb, Path(snapshot.name), target)
 
     elf_report: dict[str, Any] | None = None
     if check_16k:
@@ -292,16 +326,12 @@ def stage_driver(
     if dest_norm in ("download", "sdcard"):
         remote_target = f"/sdcard/Download/{rname}"
         try:
-            _adb_push(adb, local, remote_target)
+            push(remote_target)
             remote_sha256 = None
             if verify_sha256:
                 sha_out = adb.shell("sha256sum", shlex.quote(remote_target), timeout=30.0)
                 remote_sha256 = _parse_sha256_output(sha_out)
-                if remote_sha256 != local_sha256:
-                    raise StagingError(
-                        f"sha256 mismatch at {remote_target}: expected {local_sha256}, got {remote_sha256}",
-                        code="SHA256_MISMATCH",
-                    )
+                _check_digest(remote_sha256, expected or local_sha256, remote_target)
         except AdbError as exc:
             err = _classify_run_as_error(str(exc), package or "")
             if err is not None:
@@ -311,6 +341,7 @@ def stage_driver(
         return {
             "ok": True,
             "dest": "download",
+            "expected_sha256": expected,
             "package": package,
             "remote_path": remote_target,
             "sha256": local_sha256,
@@ -328,7 +359,7 @@ def stage_driver(
         app_rel = f"files/{rname}"
         remote_target = f"/data/data/{pkg}/{app_rel}"
         try:
-            _adb_push(adb, local, tmp_remote)
+            push(tmp_remote)
             try:
                 cp_out = adb.shell(
                     "run-as", pkg, "sh", "-c",
@@ -359,11 +390,7 @@ def stage_driver(
                 if classified is not None:
                     raise classified
                 remote_sha256 = _parse_sha256_output(sha_out)
-                if remote_sha256 != local_sha256:
-                    raise StagingError(
-                        f"sha256 mismatch at {remote_target}: expected {local_sha256}, got {remote_sha256}",
-                        code="SHA256_MISMATCH",
-                    )
+                _check_digest(remote_sha256, expected or local_sha256, remote_target)
         finally:
             try:
                 adb.shell("rm", "-f", tmp_remote, timeout=5.0)
@@ -373,6 +400,7 @@ def stage_driver(
         return {
             "ok": True,
             "dest": "run-as",
+            "expected_sha256": expected,
             "package": pkg,
             "remote_path": remote_target,
             "sha256": local_sha256,
@@ -383,6 +411,41 @@ def stage_driver(
         }
 
     raise StagingError(f"unsupported dest {dest!r}; expected 'download' or 'run-as'")
+
+
+def pull_file(adb: Adb, remote_path: str, local_path: str | Path) -> dict[str, Any]:
+    """Pull one file, publishing the host copy only after a successful transfer."""
+    if not remote_path.startswith("/") or "\x00" in remote_path:
+        raise StagingError("pull requires an absolute remote file path")
+    local = Path(local_path)
+    adb.shell("test", "-f", shlex.quote(remote_path))
+    with tempfile.TemporaryDirectory(dir=local.parent) as tmp:
+        copy = Path(tmp) / "download"
+        result = adb._run(adb._prefix() + ["pull", remote_path, str(copy.absolute())], timeout=120)
+        if result.returncode or copy.is_symlink() or not copy.is_file():
+            raise StagingError(f"adb pull failed for {remote_path}")
+        with copy.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = copy.stat().st_size
+        copy.replace(local)
+    return {"ok": True, "action": "pull", "remote_path": remote_path, "local_path": str(local),
+            "bytes": size, "sha256": digest}
+
+
+def rm_staged(adb: Adb, remote_path: str, *, expected_sha256: str | None = None) -> dict[str, Any]:
+    """Remove only a single, literal, regular Download file, optionally checked by digest."""
+    prefix = "/sdcard/Download/"
+    if not remote_path.startswith(prefix) or ".." in remote_path:
+        raise StagingError("expected /sdcard/Download/<single-filename>")
+    _validate_remote_name(remote_path[len(prefix):])
+    expected = _expected_digest(expected_sha256)
+    adb.shell("test", "!", "-L", prefix.rstrip("/"), "&&", "test", "!", "-L", remote_path,
+              "&&", "test", "-f", remote_path)
+    if expected:
+        digest = _parse_sha256_output(adb.shell("sha256sum", remote_path, timeout=30))
+        _check_digest(digest, expected, remote_path)
+    adb.shell("rm", remote_path)
+    return {"ok": True, "action": "rm-staged", "remote_path": remote_path, "sha256": expected}
 
 
 def _resolve_pid(adb: Adb, package: str) -> int:
@@ -515,7 +578,7 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
 
 
 def register_staging_cli(subparsers: Any, device_parent: argparse.ArgumentParser) -> None:
-    """Register `stage-driver`, `check-maps`, `verify-apk` CLI subcommands."""
+    """Register file transfer, cleanup and verification commands."""
     sp = subparsers.add_parser("stage-driver", help="stage a driver .so/.apk/.adpkg.zip with 16 KiB + SHA-256 checks", parents=[device_parent])
     sp.add_argument("local_path", help="local .so, .apk, or .adpkg.zip path")
     sp.add_argument("--dest", choices=("download", "run-as", "app"), default="download", help="destination (default download)")
@@ -523,7 +586,18 @@ def register_staging_cli(subparsers: Any, device_parent: argparse.ArgumentParser
     sp.add_argument("--remote-name", help="override remote filename")
     sp.add_argument("--no-16k-check", action="store_true", help="skip 16 KiB ELF PT_LOAD alignment check")
     sp.add_argument("--no-verify-sha256", action="store_true", help="skip remote SHA-256 verification")
+    sp.add_argument("--expected-sha256", "--verified-sha256", help="pin local and remote SHA-256 (64 hex digits)")
     _add_json_flag(sp)
+
+    pp = subparsers.add_parser("pull", help="copy a device file to the host and report SHA-256", parents=[device_parent])
+    pp.add_argument("remote_path")
+    pp.add_argument("local_path")
+    _add_json_flag(pp)
+
+    rp = subparsers.add_parser("rm-staged", help="remove one file from /sdcard/Download/", parents=[device_parent])
+    rp.add_argument("remote_path")
+    rp.add_argument("--expected-sha256", help="require this SHA-256 before removal (64 hex digits)")
+    _add_json_flag(rp)
 
     mp = subparsers.add_parser("check-maps", help="verify loaded driver library in /proc/<pid>/maps", parents=[device_parent])
     mp.add_argument("package", help="target package name")
@@ -538,9 +612,9 @@ def register_staging_cli(subparsers: Any, device_parent: argparse.ArgumentParser
 
 
 def handle_staging_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | None = None) -> int | None:
-    """Handle `stage-driver`, `check-maps`, `verify-apk`; returns exit code or `None` if unhandled."""
+    """Handle file and verification commands, returning None if unhandled."""
     cmd = getattr(args, "command", None)
-    if cmd not in ("stage-driver", "check-maps", "verify-apk"):
+    if cmd not in ("stage-driver", "pull", "rm-staged", "check-maps", "verify-apk"):
         return None
 
     try:
@@ -553,17 +627,19 @@ def handle_staging_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | No
                 remote_name=args.remote_name,
                 check_16k=not args.no_16k_check,
                 verify_sha256=not args.no_verify_sha256,
+                expected_sha256=args.expected_sha256,
             )
-            exit_code = 0
+        elif cmd == "pull":
+            res = pull_file(adb, args.remote_path, args.local_path)
+        elif cmd == "rm-staged":
+            res = rm_staged(adb, args.remote_path, expected_sha256=args.expected_sha256)
         elif cmd == "check-maps":
             res = check_maps(adb, args.package, args.lib_pattern, pid=args.pid)
-            exit_code = 0 if res["ok"] else 1
         else:
             res = verify_installed_apk(adb, args.package, expected_sha256=args.expected_sha256)
-            exit_code = 0 if res["ok"] else 1
         print(adb.redact(json.dumps(res, indent=2)))
-        return exit_code
-    except (StagingError, AdbError) as exc:
+        return 0 if res["ok"] else 1
+    except (StagingError, AdbError, OSError) as exc:
         err_msg = adb.redact(str(exc))
         code = getattr(exc, "code", None)
         if getattr(args, "json", False):
