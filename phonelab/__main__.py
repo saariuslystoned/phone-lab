@@ -12,7 +12,14 @@ from pathlib import Path
 
 from .adb import Adb, AdbError, redact_text
 from .capture import handle_capture_cli, register_capture_cli
-from .devices import connect_wireless, enable_tcpip, list_devices, pair_wireless
+from .devices import (
+    connect_wireless,
+    enable_tcpip,
+    list_devices,
+    load_pool_config,
+    pair_wireless,
+    resolve_pool_lock_key,
+)
 from .displays import inventory, resolve_display, to_json
 from .driving import (
     DRIVING_COMMANDS,
@@ -249,8 +256,14 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--lock-dir", help="override cooperative device lock directory")
     device.add_argument("--no-lock", action="store_true", help="skip cooperative device lock and busy-process guard")
 
-    sub.add_parser("devices", help="list attached devices (models, transports, and hardware ids only)",
-                   parents=[device])
+    devs = sub.add_parser("devices", help="list attached devices (ADB, fastboot, and configured SSH pool)",
+                          parents=[device])
+    devs.add_argument("--pool", action="store_true",
+                      help="include lock/quarantine state per device for pool scheduling")
+    devs.add_argument("--adb-only", action="store_true",
+                      help="only query ADB (skip fastboot and configured SSH pool entries)")
+    devs.add_argument("--pool-config", help="override pool config path (default ~/.config/phonelab/pool.json)")
+    devs.add_argument("--host", help="override host tag attached to listed pool entries")
 
     conn = sub.add_parser("connect", help="enable ADB over TCP/IP, pair, or connect wirelessly", parents=[device])
     conn.add_argument("target", nargs="?", help="wireless target host:port or TLS service name")
@@ -262,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     lck_sub = lck.add_subparsers(dest="lock_command", required=True)
     lck_status = lck_sub.add_parser("status", help="show lock and quarantine state", parents=[device])
     lck_status.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+    lck_status.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
 
     lck_acq = lck_sub.add_parser("acquire", help="acquire a cooperative device lock", parents=[device])
     lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
@@ -270,15 +284,18 @@ def build_parser() -> argparse.ArgumentParser:
     lck_acq.add_argument("--process-start-token", help="optional holder process start token")
     lck_acq.add_argument("--force", action="store_true", help="override an existing live lock")
     lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+    lck_acq.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
 
     lck_ren = lck_sub.add_parser("renew", help="renew an existing cooperative device lock", parents=[device])
     lck_ren.add_argument("--ttl", type=float, default=1800.0, help="new TTL in seconds (default 1800)")
     lck_ren.add_argument("--workload", help="optional updated workload label")
     lck_ren.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+    lck_ren.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
 
     lck_rel = lck_sub.add_parser("release", help="release a cooperative device lock", parents=[device])
     lck_rel.add_argument("--force", action="store_true", help="release even if owned by another owner")
     lck_rel.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+    lck_rel.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
 
     lck_rec = lck_sub.add_parser(
         "reconcile",
@@ -287,6 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lck_rec.add_argument("--reason", required=True, help="reconciliation verification note")
     lck_rec.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+    lck_rec.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
 
     sub.add_parser("inventory", help="print every display as JSON", parents=[device])
 
@@ -418,10 +436,16 @@ def _resolve_adb(args: argparse.Namespace) -> Adb:
 
 
 def _handle_devices(args: argparse.Namespace) -> int:
+    adb_only = bool(getattr(args, "adb_only", False))
+    show_pool = bool(getattr(args, "pool", False))
     try:
         records = list_devices(
             allow_emulators=True,
             prefer_wireless=args.wireless,
+            include_fastboot=not adb_only,
+            include_pool=not adb_only,
+            pool_config=getattr(args, "pool_config", None),
+            host=getattr(args, "host", None),
         )
     except AdbError as exc:
         return _emit_error(args, str(exc), code=2)
@@ -434,6 +458,15 @@ def _handle_devices(args: argparse.Namespace) -> int:
         records = match_device(records, args.device)
 
     public_list = [r.to_public_dict() for r in records]
+    if show_pool:
+        lock_dir = getattr(args, "lock_dir", None)
+        for rec, item in zip(records, public_list):
+            st = lock_status(rec.lock_key or rec.codename or rec.tag, lock_dir=lock_dir)
+            item["locked"] = st["locked"]
+            item["quarantined"] = st["quarantined"]
+            item["lock_owner"] = st["lock"].get("owner") if st["locked"] and st["lock"] else None
+            item["workload"] = st["lock"].get("workload") if st["locked"] and st["lock"] else None
+
     if args.json:
         _emit_json({"ok": True, "count": len(public_list), "devices": public_list})
     elif not public_list:
@@ -441,9 +474,20 @@ def _handle_devices(args: argparse.Namespace) -> int:
     else:
         for item in public_list:
             codename = f" codename={item['codename']}" if item["codename"] else ""
+            host_s = f" host={item['host']}" if item.get("host") else ""
+            mode_s = f" mode={item['mode']}" if item.get("mode") and item["mode"] != "adb" else ""
+            online_s = " offline" if not item.get("online", True) else ""
+            lock_s = ""
+            if show_pool:
+                if item.get("quarantined"):
+                    lock_s = " [quarantined]"
+                elif item.get("locked"):
+                    lock_s = f" [locked:{item.get('lock_owner') or '?'}]"
+                else:
+                    lock_s = " [free]"
             print(
                 f"{item['tag']}  {item['model']} ({item['kind']}, {','.join(item['transports'])})"
-                f"{codename} id={item['hardware_id']}"
+                f"{codename}{mode_s}{host_s}{online_s}{lock_s} id={item['hardware_id']}"
             )
     return 0
 
@@ -478,12 +522,21 @@ def _handle_connect(args: argparse.Namespace) -> int:
 
 def _handle_lock(args: argparse.Namespace) -> int:
     adb: Adb | None = None
+    pool_config = getattr(args, "pool_config", None)
     try:
         if getattr(args, "device_key", None):
             key = device_lock_key(args.device_key)
         else:
-            adb = _resolve_adb(args)
-            key = device_lock_key(adb)
+            try:
+                adb = _resolve_adb(args)
+                key = device_lock_key(adb)
+            except AdbError:
+                if not args.device:
+                    raise
+                pool_key = resolve_pool_lock_key(args.device, pool_config=pool_config)
+                if not pool_key:
+                    raise
+                key = device_lock_key(pool_key)
     except AdbError as exc:
         return _emit_error(args, str(exc), code=2, adb=adb)
 
@@ -492,6 +545,12 @@ def _handle_lock(args: argparse.Namespace) -> int:
     try:
         if args.lock_command == "status":
             res = lock_status(key, lock_dir=lock_dir)
+            try:
+                host_tag = load_pool_config(pool_config).host
+            except AdbError:
+                host_tag = ""
+            if host_tag:
+                res["host"] = host_tag
             if args.json:
                 _emit_json({"ok": True, **res}, adb)
             else:

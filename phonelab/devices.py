@@ -1,11 +1,14 @@
-"""Device inventory, USB/wireless deduplication, alias matching, and wireless ADB helpers."""
+"""Device inventory, USB/wireless/fastboot/SSH pool discovery, alias matching, and wireless ADB helpers."""
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .adb import (
@@ -19,10 +22,16 @@ from .adb import (
 
 PropReader = Callable[[str, str], str]
 
+VALID_POOL_MODES = frozenset({"adb", "fastboot", "ssh"})
+_FASTBOOT_PRODUCT_RE = re.compile(
+    r"^(?:\(bootloader\)\s*)?product\s*:\s*([A-Za-z0-9._-]+)\s*$",
+    re.M,
+)
+
 
 @dataclass
 class DeviceRecord:
-    """One logical Android device (USB and wireless transports merged when they share hardware serial)."""
+    """One logical device (ADB USB/wireless merged; fastboot and SSH pool entries supported)."""
 
     model: str
     kind: str
@@ -32,13 +41,16 @@ class DeviceRecord:
     tag: str = "unknown"
     hardware_id: str = ""
     lock_key: str = ""
+    host: str = ""
+    mode: str = "adb"
+    online: bool = True
     transports: tuple[str, ...] = ()
     serial: str = field(default="", repr=False)
     alternate_serials: tuple[str, ...] = field(default=(), repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
-        """Serializable metadata safe for logs, manifests, and `--json` output (never exposes serials)."""
-        return {
+        """Serializable metadata safe for logs, manifests, and `--json` output (never exposes serials or SSH targets)."""
+        out: dict[str, Any] = {
             "model": self.model,
             "kind": self.kind,
             "transport": self.transport,
@@ -47,7 +59,37 @@ class DeviceRecord:
             "product": self.product,
             "tag": self.tag,
             "hardware_id": self.hardware_id,
+            "mode": self.mode,
+            "online": self.online,
         }
+        if self.lock_key:
+            out["lock_key"] = self.lock_key
+        if self.host:
+            out["host"] = self.host
+        return out
+
+
+@dataclass
+class PoolDeviceEntry:
+    """One locally configured device entry from `pool.json` (never prints `ssh_target` or `serial`)."""
+
+    alias: str
+    mode: str
+    model: str = ""
+    codename: str = ""
+    product: str = ""
+    role: str = ""
+    ssh_target: str = field(default="", repr=False)
+    ssh_strict_host_key_checking: bool = True
+    serial: str = field(default="", repr=False)
+
+
+@dataclass
+class PoolConfig:
+    """Local non-secret pool registry (`PHONELAB_POOL_CONFIG` or `~/.config/phonelab/pool.json`)."""
+
+    host: str = ""
+    devices: tuple[PoolDeviceEntry, ...] = ()
 
 
 def _hardware_id(identity: str) -> str:
@@ -268,13 +310,189 @@ def resolve_device_rows(
     }
 
 
+def resolve_pool_config_path(pool_config: str | Path | None = None) -> Path:
+    """Resolve pool config path: explicit > PHONELAB_POOL_CONFIG > ~/.config/phonelab/pool.json."""
+    raw = (
+        str(pool_config)
+        if pool_config is not None and str(pool_config).strip()
+        else os.environ.get("PHONELAB_POOL_CONFIG")
+        or str(Path.home() / ".config" / "phonelab" / "pool.json")
+    )
+    return Path(raw).expanduser()
+
+
+def load_pool_config(pool_config: str | Path | None = None) -> PoolConfig:
+    """Load optional local `pool.json`; missing file returns an empty `PoolConfig`."""
+    path = resolve_pool_config_path(pool_config)
+    if path.is_symlink():
+        raise AdbError(f"pool config must not be a symlink: {path.name}")
+    if not path.exists():
+        return PoolConfig(host=os.environ.get("PHONELAB_HOST", "").strip())
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AdbError(f"failed to load pool config: {exc}") from None
+    if not isinstance(data, dict):
+        raise AdbError("pool config must be a JSON object")
+    host = str(data.get("host") or os.environ.get("PHONELAB_HOST", "")).strip()
+    raw_devices = data.get("devices", [])
+    if not isinstance(raw_devices, list):
+        raise AdbError("pool config 'devices' must be a list")
+
+    entries: list[PoolDeviceEntry] = []
+    for item in raw_devices:
+        if not isinstance(item, dict):
+            raise AdbError("pool config device entry must be an object")
+        alias = str(item.get("alias") or "").strip()
+        mode = str(item.get("mode") or "adb").strip().casefold()
+        if not alias or any(ch.isspace() for ch in alias):
+            raise AdbError("pool config device entry requires a non-empty whitespace-free 'alias'")
+        if mode not in VALID_POOL_MODES:
+            raise AdbError(f"pool config device entry {alias!r} has unsupported mode {mode!r}")
+        ssh_target = str(item.get("ssh_target") or "").strip()
+        if ssh_target and (ssh_target.startswith("-") or any(ch.isspace() for ch in ssh_target)):
+            raise AdbError(f"pool config device entry {alias!r} has invalid 'ssh_target'")
+        if mode == "ssh" and not ssh_target:
+            raise AdbError(f"pool config ssh entry {alias!r} requires 'ssh_target'")
+        strict_hk = bool(item.get("ssh_strict_host_key_checking", True))
+        codename = str(item.get("codename") or alias).strip()
+        product = str(item.get("product") or codename).strip()
+        model = str(item.get("model") or codename).strip()
+        role = str(item.get("role") or "").strip()
+        serial = str(item.get("serial") or "").strip()
+        entries.append(
+            PoolDeviceEntry(
+                alias=alias,
+                mode=mode,
+                model=model,
+                codename=codename,
+                product=product,
+                role=role,
+                ssh_target=ssh_target,
+                ssh_strict_host_key_checking=strict_hk,
+                serial=serial,
+            )
+        )
+    return PoolConfig(host=host, devices=tuple(entries))
+
+
+def parse_fastboot_devices(text: str) -> list[dict[str, str]]:
+    """Parse `fastboot devices` output into raw `{serial, state}` rows."""
+    rows: list[dict[str, str]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1].casefold()
+        if state != "fastboot":
+            continue
+        rows.append({"serial": serial, "state": "fastboot"})
+    return rows
+
+
+def _read_fastboot_product(serial: str, fastboot_bin: str = "fastboot", *, timeout: float = 3.0) -> str:
+    try:
+        proc = subprocess.run(
+            [fastboot_bin, "-s", serial, "getvar", "product"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    match = _FASTBOOT_PRODUCT_RE.search(combined)
+    return match.group(1).strip() if match else ""
+
+
+def _probe_ssh_entry(entry: PoolDeviceEntry, ssh_bin: str = "ssh", *, timeout: float = 3.0) -> bool:
+    if not entry.ssh_target:
+        return False
+    cmd = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=2"]
+    if not entry.ssh_strict_host_key_checking:
+        cmd.extend(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
+    cmd.extend(["--", entry.ssh_target, "true"])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def list_fastboot_devices(
+    fastboot_bin: str = "fastboot",
+    *,
+    probe_product: bool = True,
+    pool_entries: Sequence[PoolDeviceEntry] = (),
+    host: str = "",
+) -> list[DeviceRecord]:
+    """Query `fastboot devices`; returns `[]` cleanly when `fastboot` is missing or fails."""
+    try:
+        proc = subprocess.run([fastboot_bin, "devices"], capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+
+    by_serial = {e.serial: e for e in pool_entries if e.serial}
+    records: list[DeviceRecord] = []
+    for row in parse_fastboot_devices(proc.stdout):
+        fb_serial = row["serial"]
+        matched = by_serial.get(fb_serial)
+        product = _read_fastboot_product(fb_serial, fastboot_bin=fastboot_bin) if probe_product else ""
+        if not product and matched:
+            product = matched.product or matched.codename
+        if not matched and product:
+            norm_p = _norm_alias(product)
+            matched = next(
+                (e for e in pool_entries if _norm_alias(e.codename) == norm_p or _norm_alias(e.product) == norm_p),
+                None,
+            )
+        codename = (matched.codename if matched and matched.codename else product)
+        model = (matched.model if matched and matched.model else (product or "fastboot-device"))
+        hw_id = _hardware_id(fb_serial)
+        tag = device_tag(model)
+        lock_key = device_tag(codename) if codename else tag
+        records.append(
+            DeviceRecord(
+                model=model,
+                kind="physical",
+                transport="fastboot",
+                codename=codename,
+                product=product or codename,
+                tag=tag,
+                hardware_id=hw_id,
+                lock_key=lock_key,
+                host=host,
+                mode="fastboot",
+                online=True,
+                transports=("fastboot",),
+                serial=fb_serial,
+            )
+        )
+    return records
+
+
 def list_devices(
     adb_bin: str = "adb",
     *,
     allow_emulators: bool = True,
     prefer_wireless: bool = False,
+    include_fastboot: bool = False,
+    include_pool: bool = False,
+    pool_config: str | Path | None = None,
+    host: str | None = None,
+    fastboot_bin: str = "fastboot",
+    ssh_bin: str = "ssh",
+    probe_ssh: bool = True,
 ) -> list[DeviceRecord]:
-    """Query `adb devices -l` and return deduplicated `DeviceRecord` objects."""
+    """Query `adb devices -l` and optionally merge `fastboot` and local `pool.json` SSH devices."""
+    cfg = load_pool_config(pool_config) if include_pool else PoolConfig(host=os.environ.get("PHONELAB_HOST", "").strip())
+    eff_host = (host if host is not None else cfg.host).strip()
+
     adb = Adb(adb=adb_bin)
     proc = adb._run([adb_bin, "devices", "-l"], 15)
     if proc.returncode:
@@ -287,7 +505,85 @@ def list_devices(
     )
     if not allow_emulators:
         records = [r for r in records if r.kind == "physical"]
+    for rec in records:
+        rec.host = eff_host
+        rec.mode = "adb"
+
+    seen_keys = {_norm_alias(r.lock_key) for r in records if r.lock_key}
+    seen_hw = {r.hardware_id for r in records if r.hardware_id}
+
+    if include_fastboot or include_pool:
+        for fb in list_fastboot_devices(
+            fastboot_bin=fastboot_bin,
+            pool_entries=cfg.devices,
+            host=eff_host,
+        ):
+            fb_key = _norm_alias(fb.lock_key)
+            if (fb.hardware_id and fb.hardware_id in seen_hw) or (fb_key and fb_key in seen_keys):
+                for existing in records:
+                    if existing.hardware_id == fb.hardware_id or _norm_alias(existing.lock_key) == fb_key:
+                        if "fastboot" not in existing.transports:
+                            existing.transports = (*existing.transports, "fastboot")
+                        break
+                continue
+            records.append(fb)
+            if fb_key:
+                seen_keys.add(fb_key)
+            if fb.hardware_id:
+                seen_hw.add(fb.hardware_id)
+
+    if include_pool:
+        for entry in cfg.devices:
+            if entry.mode != "ssh":
+                continue
+            norm_alias = _norm_alias(entry.codename or entry.alias)
+            if norm_alias and norm_alias in seen_keys:
+                continue
+            online = _probe_ssh_entry(entry, ssh_bin=ssh_bin) if probe_ssh else True
+            hw_seed = entry.serial or f"{eff_host}:{entry.alias}:{entry.codename}"
+            lock_key = device_tag(entry.codename or entry.alias)
+            records.append(
+                DeviceRecord(
+                    model=entry.model or entry.codename or entry.alias,
+                    kind="physical",
+                    transport="ssh",
+                    codename=entry.codename or entry.alias,
+                    product=entry.product or entry.codename or entry.alias,
+                    tag=device_tag(entry.model or entry.alias),
+                    hardware_id=_hardware_id(hw_seed),
+                    lock_key=lock_key,
+                    host=eff_host,
+                    mode="ssh",
+                    online=online,
+                    transports=("ssh",),
+                    serial=entry.serial,
+                )
+            )
+            if norm_alias:
+                seen_keys.add(norm_alias)
+
     return records
+
+
+def resolve_pool_lock_key(
+    query: str,
+    *,
+    pool_config: str | Path | None = None,
+    fastboot_bin: str = "fastboot",
+) -> str | None:
+    """Resolve `query` to a safe lock key across configured `pool.json` and `fastboot` entries."""
+    cfg = load_pool_config(pool_config)
+    q = _norm_alias(query)
+    if not q:
+        return None
+    for entry in cfg.devices:
+        candidates = (entry.alias, entry.codename, entry.product, entry.model, device_tag(entry.model))
+        if any(c and _norm_alias(c) == q for c in candidates):
+            return device_tag(entry.codename or entry.alias)
+    for fb in list_fastboot_devices(fastboot_bin=fastboot_bin, pool_entries=cfg.devices, host=cfg.host):
+        if match_device([fb], query):
+            return fb.lock_key
+    return None
 
 
 def enable_tcpip(adb: Adb, port: int = 5555) -> dict[str, Any]:
