@@ -1,0 +1,36 @@
+{
+  "clean_window": {
+    "boot_id": "synth-boot-alpha",
+    "before_kmsg": "6,200,10000000,-;thermal: steady\n6,201,10005000,-;scheduler: idle\n",
+    "after_kmsg": "6,200,10000000,-;thermal: steady\n6,201,10005000,-;scheduler: idle\n6,202,10500000,-;scheduler: step ok\n6,203,10900000,-;display: frame done\n",
+    "before_dmesg": "[   10.000000] thermal: steady\n[   10.005000] scheduler: idle\n",
+    "after_dmesg": "[   10.000000] thermal: steady\n[   10.005000] scheduler: idle\n[   10.500000] scheduler: step ok\n[   10.900000] display: frame done\n"
+  },
+  "ring_buffer_wrap": {
+    "boot_id": "synth-boot-alpha",
+    "before_kmsg": "6,200,10000000,-;thermal: steady\n6,201,10005000,-;scheduler: idle\n",
+    "after_kmsg": "6,4296,45000000,-;chatty: burst line 4095\n6,4297,45001000,-;chatty: burst line 4096\n",
+    "before_dmesg": "[   10.000000] thermal: steady\n[   10.005000] scheduler: idle\n",
+    "after_dmesg": "[   45.000000] chatty: burst line 4095\n[   45.001000] chatty: burst line 4096\n"
+  },
+  "sequence_or_timestamp_gap": {
+    "boot_id": "synth-boot-alpha",
+    "before_kmsg": "6,200,10000000,-;thermal: steady\n6,201,10005000,-;scheduler: idle\n",
+    "after_kmsg": "6,200,10000000,-;thermal: steady\n6,201,10005000,-;scheduler: idle\n6,240,12000000,-;scheduler: resumed after dropped printk\n",
+    "before_dmesg": "[   10.000000] thermal: steady\n[   10.005000] scheduler: idle\n",
+    "after_dmesg": "[   10.000000] thermal: steady\n[   10.005000] scheduler: idle\n[   11.200000] klogd: lost 38 messages due to rate limit\n[   12.000000] scheduler: resumed\n"
+  },
+  "device_reboot": {
+    "before_boot_id": "synth-boot-alpha",
+    "after_boot_id": "synth-boot-beta",
+    "before_kmsg": "6,850,95000000,-;workload: dispatch\n6,851,95100000,-;workload: running\n",
+    "after_kmsg": "6,1,100000,-;Linux version synthetic\n6,2,250000,-;init: cold boot complete\n",
+    "before_dmesg": "[   95.000000] workload: dispatch\n[   95.100000] workload: running\n",
+    "after_dmesg": "[    0.100000] Linux version synthetic\n[    0.250000] init: cold boot complete\n"
+  },
+  "domain_signature_fault": {
+    "boot_id": "synth-boot-alpha",
+    "before_kmsg": "6,300,20000000,-;edgetpu: session opened\n",
+    "after_kmsg": "6,300,20000000,-;edgetpu: session opened\n3,301,20500000,-;edgetpu_k: firmware crash vii_timeout on queue 0\n"
+  }
+}

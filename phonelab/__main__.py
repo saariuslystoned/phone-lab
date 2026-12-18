@@ -22,7 +22,16 @@ from .driving import (
     tap_xy,
 )
 from .faults import handle_faults_cli, register_faults_cli
-from .lock import LockError, acquire_lock, device_guard, device_lock_key, lock_status, release_lock, renew_lock
+from .lock import (
+    LockError,
+    acquire_lock,
+    device_guard,
+    device_lock_key,
+    lock_status,
+    reconcile_lock,
+    release_lock,
+    renew_lock,
+)
 from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
@@ -256,18 +265,31 @@ def build_parser() -> argparse.ArgumentParser:
     lck_acq = lck_sub.add_parser("acquire", help="acquire a cooperative device lock", parents=[device])
     lck_acq.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
+    lck_acq.add_argument("--workload", help="optional workload domain (e.g. gpu, edgetpu, freesched)")
+    lck_acq.add_argument("--pid", type=int, help="holder PID to monitor on this host (default: current PID)")
+    lck_acq.add_argument("--process-start-token", help="optional holder process start token")
     lck_acq.add_argument("--force", action="store_true", help="override an existing live lock")
     lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     lck_ren = lck_sub.add_parser("renew", help="renew an existing cooperative device lock", parents=[device])
     lck_ren.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_ren.add_argument("--ttl", type=float, default=1800.0, help="new TTL in seconds (default 1800)")
+    lck_ren.add_argument("--workload", help="optional updated workload label")
     lck_ren.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     lck_rel = lck_sub.add_parser("release", help="release a cooperative device lock", parents=[device])
     lck_rel.add_argument("--owner", help="lock owner identity (defaults to --lock-owner)")
     lck_rel.add_argument("--force", action="store_true", help="release even if owned by another owner")
     lck_rel.add_argument("--device-key", help="explicit lock key (skip device resolution)")
+
+    lck_rec = lck_sub.add_parser(
+        "reconcile",
+        help="reconcile stale holder / dirty-device state and clear quarantine",
+        parents=[device],
+    )
+    lck_rec.add_argument("--owner", help="reconciling operator/agent identity (defaults to --lock-owner)")
+    lck_rec.add_argument("--reason", required=True, help="reconciliation verification note")
+    lck_rec.add_argument("--device-key", help="explicit lock key (skip device resolution)")
 
     sub.add_parser("inventory", help="print every display as JSON", parents=[device])
 
@@ -477,8 +499,12 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 _emit_json({"ok": True, **res}, adb)
             else:
                 state = "quarantined" if res["quarantined"] else ("locked" if res["locked"] else "unlocked")
-                who = f" owner={res['lock'].get('owner')}" if res["locked"] and res["lock"] else ""
-                print(f"{res['device']}: {state}{who}")
+                detail = (
+                    f" reason={res.get('quarantine_reason')}"
+                    if res["quarantined"] and res.get("quarantine_reason")
+                    else (f" owner={res['lock'].get('owner')}" if res["locked"] and res["lock"] else "")
+                )
+                print(f"{res['device']}: {state}{detail}")
             return 0
         if args.lock_command == "acquire":
             eff_owner = owner or f"phonelab-{os.getpid()}"
@@ -489,6 +515,9 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 lock_dir=lock_dir,
                 command="lock acquire",
                 force=args.force,
+                pid=getattr(args, "pid", None),
+                process_start_token=getattr(args, "process_start_token", None),
+                workload=getattr(args, "workload", None),
             )
             if args.json:
                 _emit_json({"ok": True, "lock": lock_info}, adb)
@@ -496,7 +525,13 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 print(f"{lock_info['device']}: acquired by {lock_info['owner']} until {lock_info['expires_at']}")
             return 0
         if args.lock_command == "renew":
-            lock_info = renew_lock(key, owner=owner, ttl_s=args.ttl, lock_dir=lock_dir)
+            lock_info = renew_lock(
+                key,
+                owner=owner,
+                ttl_s=args.ttl,
+                lock_dir=lock_dir,
+                workload=getattr(args, "workload", None),
+            )
             if args.json:
                 _emit_json({"ok": True, "lock": lock_info}, adb)
             else:
@@ -509,6 +544,19 @@ def _handle_lock(args: argparse.Namespace) -> int:
             else:
                 state = "released" if res["released"] else f"not released ({res.get('reason', 'unknown')})"
                 print(f"{res['device']}: {state}")
+            return 0
+        if args.lock_command == "reconcile":
+            res = reconcile_lock(
+                key,
+                owner=owner or "",
+                reason=args.reason,
+                lock_dir=lock_dir,
+                adb=adb,
+            )
+            if args.json:
+                _emit_json({"ok": True, **res}, adb)
+            else:
+                print(f"{res['device']}: reconciled by {res['owner']} ({res['reason']})")
             return 0
     except LockError as exc:
         return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)

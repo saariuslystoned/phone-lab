@@ -88,7 +88,7 @@ class RedactionTests(unittest.TestCase):
     def test_adb_tcp_serial_re_and_loopback_preservation(self):
         sample = (
             f"adb connect {WIFI_ENDPOINT} ok; adb -s 198.51.100.77:5555 shell; "
-            f"seen {TLS_ENDPOINT} and _adb-tls-pairing._tcp and 10.127.0.5:41234; "
+            f"seen {TLS_ENDPOINT} and _adb-tls-pairing._tcp and 192.0.2.127:41234; "
             "viewer on http://127.0.0.1:8791 and 0.0.0.0:8792"
         )
         self.assertIsNotNone(ADB_TCP_SERIAL_RE.search(sample))
@@ -97,7 +97,7 @@ class RedactionTests(unittest.TestCase):
         self.assertNotIn("198.51.100.77:5555", redacted)
         self.assertNotIn(TLS_ENDPOINT, redacted)
         self.assertNotIn("_adb-tls-pairing._tcp", redacted)
-        self.assertNotIn("10.127.0.5:41234", redacted)
+        self.assertNotIn("192.0.2.127:41234", redacted)
         self.assertIn("adb connect <serial>", redacted)
         self.assertIn("adb -s <serial>", redacted)
         self.assertIn("http://127.0.0.1:8791", redacted)

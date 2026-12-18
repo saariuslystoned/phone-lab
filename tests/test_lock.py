@@ -2,26 +2,33 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import os
 import re
+import socket
 import stat
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from phonelab.__main__ import main as cli_main
 from phonelab.lock import (
     DEFAULT_BUSY_PROCESSES,
     LOCK_SCHEMA,
+    QUARANTINE_SCHEMA,
+    RECONCILE_SCHEMA,
     LockError,
     acquire_lock,
     check_busy_processes,
     device_guard,
     device_lock_key,
     lock_status,
+    reconcile_lock,
     release_lock,
     renew_lock,
     resolve_lock_dir,
@@ -69,15 +76,29 @@ class LockLifecycleTests(unittest.TestCase):
     def test_acquire_renew_status_release_and_permissions(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_dir = Path(tmp) / "locks"
-            payload = acquire_lock("pixel-10-pro-fold", owner="agent-a", ttl_s=60, lock_dir=lock_dir)
+            payload = acquire_lock(
+                "pixel-10-pro-fold",
+                owner="agent-a",
+                ttl_s=60,
+                lock_dir=lock_dir,
+                workload="freesched",
+                process_start_token="tok-v1",
+            )
             self.assertEqual(payload["schema"], LOCK_SCHEMA)
             self.assertEqual(payload["owner"], "agent-a")
             self.assertEqual(payload["ttl_minutes"], 1)
+            self.assertEqual(payload["ttl_seconds"], 60.0)
+            self.assertEqual(payload["heartbeat_seq"], 0)
+            self.assertEqual(payload["workload"], "freesched")
+            self.assertEqual(payload["process_start_token"], "tok-v1")
+            self.assertEqual(payload["pid"], os.getpid())
+            self.assertEqual(payload["host"], socket.gethostname())
             self.assertRegex(payload["lease_id"], r"^[0-9a-f]{16}$")
             self.assertIsNone(payload["note"])
             self.assertIsNone(payload["iface"])
             self.assertIsNone(payload["adb_serial"])
             self.assertTrue(payload["acquired_at"].endswith("Z"))
+            self.assertTrue(payload["heartbeat_at"].endswith("Z"))
             self.assertTrue(payload["expires_at"].endswith("Z"))
 
             dir_mode = stat.S_IMODE(lock_dir.stat().st_mode)
@@ -85,17 +106,43 @@ class LockLifecycleTests(unittest.TestCase):
             self.assertEqual(dir_mode, 0o700)
             self.assertEqual(file_mode, 0o600)
 
-            st = lock_status("pixel-10-pro-fold", lock_dir=lock_dir)
+            st = lock_status("pixel-10-pro-fold", lock_dir=lock_dir, token_probe=lambda _p: "tok-v1")
             self.assertTrue(st["locked"])
             self.assertFalse(st["quarantined"])
             self.assertEqual(st["lock"]["owner"], "agent-a")
 
             with self.assertRaises(LockError) as ctx:
-                acquire_lock("pixel-10-pro-fold", owner="agent-b", ttl_s=60, lock_dir=lock_dir)
+                acquire_lock(
+                    "pixel-10-pro-fold",
+                    owner="agent-b",
+                    ttl_s=60,
+                    lock_dir=lock_dir,
+                    token_probe=lambda _p: "tok-v1",
+                )
             self.assertEqual(ctx.exception.exit_code, 4)
 
-            renewed = renew_lock("pixel-10-pro-fold", owner="agent-a", ttl_s=120, lock_dir=lock_dir)
+            renewed = renew_lock(
+                "pixel-10-pro-fold",
+                owner="agent-a",
+                ttl_s=120,
+                lock_dir=lock_dir,
+                token_probe=lambda _p: "tok-v1",
+            )
             self.assertGreater(renewed["expires_at_epoch"], payload["expires_at_epoch"])
+            self.assertEqual(renewed["heartbeat_seq"], 1)
+            self.assertEqual(renewed["ttl_seconds"], 120.0)
+            self.assertEqual(renewed["workload"], "freesched")
+            self.assertEqual(renewed["acquired_at"], payload["acquired_at"])
+
+            renewed2 = renew_lock(
+                "pixel-10-pro-fold",
+                owner="agent-a",
+                ttl_seconds=180,
+                lock_dir=lock_dir,
+                token_probe=lambda _p: "tok-v1",
+            )
+            self.assertEqual(renewed2["heartbeat_seq"], 2)
+            self.assertEqual(renewed2["ttl_seconds"], 180.0)
 
             with self.assertRaises(LockError):
                 release_lock("pixel-10-pro-fold", owner="agent-b", lock_dir=lock_dir)
@@ -152,6 +199,20 @@ class LockLifecycleTests(unittest.TestCase):
             st_exp2 = lock_status("pixel-9", lock_dir=lock_dir)
             self.assertFalse(st_exp2["locked"])
             self.assertTrue(st_exp2["expired"])
+            self.assertTrue(st_exp2["quarantined"])
+            self.assertEqual(st_exp2["quarantine_reason"], "expired_holder")
+            self.assertEqual(st_exp2["stale_holder"]["owner"], "legacy-owner")
+
+            # Never perform a silent blind takeover of an expired lock until explicit reconciliation runs
+            with self.assertRaises(LockError) as ctx_q:
+                acquire_lock("pixel-9", owner="other", lock_dir=lock_dir)
+            self.assertEqual(ctx_q.exception.reason, "quarantined")
+
+            rec = reconcile_lock("pixel-9", owner="other", reason="verified idle device", lock_dir=lock_dir)
+            self.assertTrue(rec["reconciled"])
+            self.assertEqual(rec["schema"], RECONCILE_SCHEMA)
+            self.assertEqual(rec["cleared_quarantine_reason"], "expired_holder")
+
             acquired = acquire_lock("pixel-9", owner="other", lock_dir=lock_dir)
             self.assertEqual(acquired["schema"], "smoky.device-lock.v1")
 
@@ -280,6 +341,254 @@ class GuardAndBusyTests(unittest.TestCase):
             self.assertEqual(ctx.exception.reason, "busy")
             # Lock acquired before busy check must be cleaned up on refusal
             self.assertFalse(lock_status("pixel-10-pro-fold", lock_dir=lock_dir)["locked"])
+
+
+class StaleHolderQuarantineAndReconcileTests(unittest.TestCase):
+    def test_dead_holder_pid_transitions_to_quarantine_and_blocks_acquire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            acquire_lock(
+                "pixel-10-pro-fold",
+                owner="gpu-worker",
+                ttl_s=600,
+                lock_dir=lock_dir,
+                pid=987654,
+                workload="gpu",
+            )
+
+            def fake_kill(pid: int, sig: int) -> None:
+                if pid == 987654:
+                    raise ProcessLookupError(3, "No such process")
+
+            with mock.patch("phonelab.lock.os.kill", side_effect=fake_kill):
+                with self.assertRaises(LockError) as ctx:
+                    acquire_lock("pixel-10-pro-fold", owner="tpu-worker", lock_dir=lock_dir)
+                self.assertEqual(ctx.exception.reason, "quarantined")
+
+                st = lock_status("pixel-10-pro-fold", lock_dir=lock_dir)
+                self.assertFalse(st["locked"])
+                self.assertTrue(st["quarantined"])
+                self.assertEqual(st["quarantine_reason"], "dead_holder_pid")
+                self.assertEqual(st["stale_holder"]["owner"], "gpu-worker")
+                self.assertEqual(st["stale_holder"]["workload"], "gpu")
+                self.assertEqual(st["quarantine"]["schema"], QUARANTINE_SCHEMA)
+
+    def test_mismatched_process_start_token_quarantines_recycled_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            acquire_lock(
+                "pixel-10-pro-fold",
+                owner="tpu-worker",
+                ttl_s=600,
+                lock_dir=lock_dir,
+                process_start_token="incarnation-1",
+                workload="edgetpu",
+            )
+            st = lock_status(
+                "pixel-10-pro-fold",
+                lock_dir=lock_dir,
+                token_probe=lambda _pid: "incarnation-2",
+            )
+            self.assertFalse(st["locked"])
+            self.assertTrue(st["quarantined"])
+            self.assertEqual(st["quarantine_reason"], "dead_holder_pid")
+            self.assertEqual(st["stale_holder"]["process_start_token"], "incarnation-1")
+
+    def test_remote_host_lock_does_not_check_local_pid_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            acquire_lock(
+                "pixel-10-pro-fold",
+                owner="remote-worker",
+                ttl_s=600,
+                lock_dir=lock_dir,
+                pid=999991,
+                host="other-lab-host.local",
+            )
+            st = lock_status("pixel-10-pro-fold", lock_dir=lock_dir)
+            self.assertTrue(st["locked"])
+            self.assertFalse(st["quarantined"])
+
+    def test_device_guard_quarantines_expired_lock_instead_of_blind_takeover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            lock_dir.mkdir(mode=0o700)
+            (lock_dir / "pixel-10-pro-fold.json").write_text(
+                json.dumps(
+                    {
+                        "schema": LOCK_SCHEMA,
+                        "device": "pixel-10-pro-fold",
+                        "owner": "stalled-runner",
+                        "expires_at_epoch": time.time() - 5,
+                    }
+                )
+            )
+            adb = _FakeAdb()
+            with self.assertRaises(LockError) as ctx:
+                with device_guard(adb, owner="next-runner", lock_dir=lock_dir):
+                    pass
+            self.assertEqual(ctx.exception.reason, "quarantined")
+            st = lock_status("pixel-10-pro-fold", lock_dir=lock_dir)
+            self.assertTrue(st["quarantined"])
+            self.assertEqual(st["quarantine_reason"], "expired_holder")
+
+    def test_reconcile_verifies_stale_holder_gone_and_runs_device_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            lock_dir.mkdir(mode=0o700)
+            (lock_dir / "pixel-10-pro-fold.json").write_text(
+                json.dumps(
+                    {
+                        "schema": LOCK_SCHEMA,
+                        "device": "pixel-10-pro-fold",
+                        "owner": "hung-bench",
+                        "pid": 777777,
+                        "host": socket.gethostname(),
+                        "expires_at_epoch": time.time() - 30,
+                    }
+                )
+            )
+
+            # 1. If stale holder PID is still alive on host, reconcile refuses
+            with self.assertRaises(LockError) as ctx_alive:
+                reconcile_lock(
+                    "pixel-10-pro-fold",
+                    owner="operator-1",
+                    reason="attempt cleanup",
+                    lock_dir=lock_dir,
+                    pid_probe=lambda _pid: True,
+                )
+            self.assertEqual(ctx_alive.exception.reason, "stale_holder_alive")
+            self.assertTrue(lock_status("pixel-10-pro-fold", lock_dir=lock_dir)["quarantined"])
+
+            # 2. If stale holder is gone, but device_probe reports dirty state, reconcile refuses
+            with self.assertRaises(LockError) as ctx_dirty:
+                reconcile_lock(
+                    "pixel-10-pro-fold",
+                    owner="operator-1",
+                    reason="attempt cleanup",
+                    lock_dir=lock_dir,
+                    pid_probe=lambda _pid: False,
+                    device_probe=lambda: {"ok": False, "error": "GPU wedged at max_freq"},
+                )
+            self.assertEqual(ctx_dirty.exception.reason, "reconcile_failed")
+            self.assertTrue(lock_status("pixel-10-pro-fold", lock_dir=lock_dir)["quarantined"])
+
+            # 3. Once stale holder is gone and device_probe passes, quarantine clears and metadata persists
+            probe_calls: list[object] = []
+            adb = _FakeAdb()
+
+            def clean_probe(dev_adb: object) -> dict:
+                probe_calls.append(dev_adb)
+                return {"ok": True, "gpu_wedged": False, "temp_c": 35.2}
+
+            rec = reconcile_lock(
+                "pixel-10-pro-fold",
+                owner="operator-1",
+                reason="verified processes dead and GPU idle",
+                lock_dir=lock_dir,
+                adb=adb,
+                pid_probe=lambda _pid: False,
+                device_probe=clean_probe,
+            )
+            self.assertEqual(probe_calls, [adb])
+            self.assertTrue(rec["reconciled"])
+            self.assertTrue(rec["was_quarantined"])
+            self.assertEqual(rec["cleared_quarantine_reason"], "expired_holder")
+            self.assertEqual(rec["device_probe"]["temp_c"], 35.2)
+
+            st_after = lock_status("pixel-10-pro-fold", lock_dir=lock_dir)
+            self.assertFalse(st_after["quarantined"])
+            self.assertFalse(st_after["locked"])
+            self.assertEqual(st_after["last_reconciliation"]["owner"], "operator-1")
+
+            # 4. Next clean acquire succeeds, and reconcile refuses to clobber a live healthy lock
+            fresh = acquire_lock("pixel-10-pro-fold", owner="freesched-1", lock_dir=lock_dir, workload="freesched")
+            self.assertEqual(fresh["owner"], "freesched-1")
+            with self.assertRaises(LockError) as ctx_live:
+                reconcile_lock(
+                    "pixel-10-pro-fold",
+                    owner="intruder",
+                    reason="try steal",
+                    lock_dir=lock_dir,
+                )
+            self.assertEqual(ctx_live.exception.reason, "active_holder")
+
+    def test_cli_lock_reconcile_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "pixel-10-pro-fold.json").write_text(
+                json.dumps(
+                    {
+                        "schema": LOCK_SCHEMA,
+                        "device": "pixel-10-pro-fold",
+                        "owner": "expired-cli-job",
+                        "expires_at_epoch": time.time() - 60,
+                    }
+                )
+            )
+            # Ordinary CLI acquire is refused with exit 4 (quarantined)
+            acq_err = io.StringIO()
+            with redirect_stdout(acq_err):
+                rc_err = cli_main(
+                    [
+                        "lock",
+                        "acquire",
+                        "--device-key",
+                        "pixel-10-pro-fold",
+                        "--owner",
+                        "next-job",
+                        "--lock-dir",
+                        tmp,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_err, 4)
+            self.assertEqual(json.loads(acq_err.getvalue())["reason"], "quarantined")
+
+            # CLI reconcile clears quarantine
+            rec_out = io.StringIO()
+            with redirect_stdout(rec_out):
+                rc_rec = cli_main(
+                    [
+                        "lock",
+                        "reconcile",
+                        "--device-key",
+                        "pixel-10-pro-fold",
+                        "--owner",
+                        "next-job",
+                        "--reason",
+                        "host and device checked clean",
+                        "--lock-dir",
+                        tmp,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_rec, 0)
+            rec_payload = json.loads(rec_out.getvalue())
+            self.assertTrue(rec_payload["ok"])
+            self.assertTrue(rec_payload["reconciled"])
+            self.assertEqual(rec_payload["cleared_quarantine_reason"], "expired_holder")
+
+            # Subsequent CLI acquire succeeds
+            acq_ok = io.StringIO()
+            with redirect_stdout(acq_ok):
+                rc_ok = cli_main(
+                    [
+                        "lock",
+                        "acquire",
+                        "--device-key",
+                        "pixel-10-pro-fold",
+                        "--owner",
+                        "next-job",
+                        "--workload",
+                        "edgetpu",
+                        "--lock-dir",
+                        tmp,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(json.loads(acq_ok.getvalue())["lock"]["workload"], "edgetpu")
 
 
 if __name__ == "__main__":
