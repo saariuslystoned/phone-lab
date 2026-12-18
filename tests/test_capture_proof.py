@@ -30,6 +30,8 @@ def _rich_png(width: int = 240, height: int = 320) -> bytes:
         draw.rectangle([i, 0, i + 7, height - 1], fill=((i * 7) % 256, (i * 13) % 256, (i * 19) % 256))
     for j in range(0, height, 16):
         draw.line([(0, j), (width - 1, j)], fill=(250, (j * 5) % 256, 30), width=2)
+    draw.ellipse([16, 48, width - 16, height - 24], outline=(240, 210, 90), width=3)
+    draw.line([(0, 0), (width - 1, height - 1)], fill=(90, 220, 180), width=3)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
