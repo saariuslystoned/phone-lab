@@ -22,7 +22,7 @@ OTHER = "9Z8Y7X6W5V4U3T"
 WIFI_ENDPOINT = "192.0.2.50:5555"
 TLS_ENDPOINT = "adb-TESTTLS123-xyz._adb-tls-connect._tcp"
 DEVICES = f"""List of devices attached
-{FOLD}         device usb:0-1.4.2 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:4
+{FOLD}         device usb:0-1.4.2 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:4
 emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:8
 """
 TWO_PHONES = DEVICES + f"{OTHER}         device usb:0-1.3 product:tokay model:Pixel_9 device:tokay transport_id:9\n"
@@ -41,7 +41,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(
             [(r["model"], r["kind"], r["device"], r["product"], r["transport"]) for r in rows],
             [
-                ("Pixel 10 Pro Fold", "physical", "rango", "rango", "usb"),
+                ("Pixel 10 Pro Fold", "physical", "lab-alpha", "lab-alpha", "usb"),
                 ("sdk gphone64 arm64", "emulator", "emu64a", "sdk_gphone64_arm64", "emulator"),
                 ("Pixel 9", "physical", "tokay", "tokay", "usb"),
             ],
@@ -50,9 +50,9 @@ class ParseTests(unittest.TestCase):
     def test_wireless_rows_parsed_as_wireless_transport(self):
         text = (
             "List of devices attached\n"
-            f"{WIFI_ENDPOINT} product:mustang model:Pixel_10_Pro_XL device:mustang\n"
-            f"{WIFI_ENDPOINT} device product:mustang model:Pixel_10_Pro_XL device:mustang transport_id:5\n"
-            f"{TLS_ENDPOINT} device product:rango model:Pixel_10_Pro_Fold device:rango transport_id:6\n"
+            f"{WIFI_ENDPOINT} product:lab-beta model:Pixel_10_Pro_XL device:lab-beta\n"
+            f"{WIFI_ENDPOINT} device product:lab-beta model:Pixel_10_Pro_XL device:lab-beta transport_id:5\n"
+            f"{TLS_ENDPOINT} device product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:6\n"
         )
         rows = parse_devices(text)
         self.assertEqual(len(rows), 2)
@@ -191,9 +191,9 @@ class ResolveTests(unittest.TestCase):
     def test_device_codename_and_wireless_preference_resolve(self):
         dual = (
             "List of devices attached\n"
-            f"{FOLD}         device usb:0-1.4.2 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:4\n"
-            f"{WIFI_ENDPOINT} device product:rango model:Pixel_10_Pro_Fold device:rango transport_id:5\n"
-            f"{OTHER}        device usb:0-1.3 product:mustang model:Pixel_10_Pro_XL device:mustang transport_id:9\n"
+            f"{FOLD}         device usb:0-1.4.2 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:4\n"
+            f"{WIFI_ENDPOINT} device product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:5\n"
+            f"{OTHER}        device usb:0-1.3 product:lab-beta model:Pixel_10_Pro_XL device:lab-beta transport_id:9\n"
         )
 
         def fake_run(argv, timeout, binary=False):
@@ -207,7 +207,7 @@ class ResolveTests(unittest.TestCase):
                 return SimpleNamespace(stdout=OTHER + "\n", stderr="", returncode=0)
             return SimpleNamespace(stdout="", stderr="", returncode=0)
 
-        adb = Adb(device="rango", wireless=True)
+        adb = Adb(device="lab-alpha", wireless=True)
         adb._run = fake_run
         adb.resolve()
         self.assertEqual(adb.serial, WIFI_ENDPOINT)

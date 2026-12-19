@@ -37,8 +37,8 @@ class DeviceRecordPrivacyTests(unittest.TestCase):
             model="Pixel 10 Pro Fold",
             kind="physical",
             transport="usb",
-            codename="rango",
-            product="rango",
+            codename="lab-alpha",
+            product="lab-alpha",
             tag="pixel-10-pro-fold",
             hardware_id="deadbeef",
             transports=("usb", "wireless"),
@@ -59,8 +59,8 @@ class DeduplicationTests(unittest.TestCase):
     def test_usb_and_wireless_of_same_device_merge_and_prefer_usb_by_default(self):
         text = (
             "List of devices attached\n"
-            f"{WIFI_A} device product:rango model:Pixel_10_Pro_Fold device:rango transport_id:5\n"
-            f"{SER_A} device usb:0-1.4 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:4\n"
+            f"{WIFI_A} device product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:5\n"
+            f"{SER_A} device usb:0-1.4 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:4\n"
         )
         rows = parse_devices(text)
         prop_calls = []
@@ -88,7 +88,7 @@ class DeduplicationTests(unittest.TestCase):
     def test_wireless_only_uses_wireless_even_without_prefer_wireless(self):
         text = (
             "List of devices attached\n"
-            f"{WIFI_TLS} device product:kodiak model:Pixel_Test_Kodiak device:kodiak transport_id:7\n"
+            f"{WIFI_TLS} device product:lab-linux model:Pixel_Test_Linux device:lab-linux transport_id:7\n"
         )
         rows = parse_devices(text)
         called = []
@@ -106,8 +106,8 @@ class DeduplicationTests(unittest.TestCase):
     def test_usb_only_does_not_probe_getprop(self):
         text = (
             "List of devices attached\n"
-            f"{SER_A} device usb:0-1.4 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:4\n"
-            f"{SER_B} device usb:0-1.5 product:mustang model:Pixel_10_Pro_XL device:mustang transport_id:5\n"
+            f"{SER_A} device usb:0-1.4 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:4\n"
+            f"{SER_B} device usb:0-1.5 product:lab-beta model:Pixel_10_Pro_XL device:lab-beta transport_id:5\n"
         )
         rows = parse_devices(text)
         called = []
@@ -123,8 +123,8 @@ class DeduplicationTests(unittest.TestCase):
     def test_duplicate_model_tags_are_disambiguated(self):
         text = (
             "List of devices attached\n"
-            f"{SER_A} device usb:0-1.4 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:4\n"
-            f"{SER_B} device usb:0-1.5 product:rango model:Pixel_10_Pro_Fold device:rango transport_id:5\n"
+            f"{SER_A} device usb:0-1.4 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:4\n"
+            f"{SER_B} device usb:0-1.5 product:lab-alpha model:Pixel_10_Pro_Fold device:lab-alpha transport_id:5\n"
         )
         records = deduplicate_devices(parse_devices(text))
         self.assertEqual(len(records), 2)
@@ -132,39 +132,39 @@ class DeduplicationTests(unittest.TestCase):
         self.assertTrue(records[0].tag.startswith("pixel-10-pro-fold-"))
         self.assertTrue(records[1].tag.startswith("pixel-10-pro-fold-"))
         self.assertNotEqual(records[0].lock_key, records[1].lock_key)
-        self.assertTrue(records[0].lock_key.startswith("rango-"))
-        self.assertTrue(records[1].lock_key.startswith("rango-"))
+        self.assertTrue(records[0].lock_key.startswith("lab-alpha-"))
+        self.assertTrue(records[1].lock_key.startswith("lab-alpha-"))
 
 
 class MatchDeviceTests(unittest.TestCase):
     def test_match_friendly_aliases_and_ro_product_device_fallback(self):
         records = [
             DeviceRecord(model="Pixel 10 Pro Fold", kind="physical", transport="usb",
-                         codename="rango", product="rango", tag="pixel-10-pro-fold",
+                         codename="lab-alpha", product="lab-alpha", tag="pixel-10-pro-fold",
                          hardware_id="11111111", serial=SER_A),
             DeviceRecord(model="Pixel 10 Pro XL", kind="physical", transport="usb",
-                         codename="mustang", product="mustang", tag="pixel-10-pro-xl",
+                         codename="lab-beta", product="lab-beta", tag="pixel-10-pro-xl",
                          hardware_id="22222222", serial=SER_B),
             DeviceRecord(model="Test Phone K", kind="physical", transport="usb",
                          codename="", product="", tag="test-phone-k",
                          hardware_id="33333333", serial="SYNTHSERK003"),
             DeviceRecord(model="Test Phone Y", kind="physical", transport="usb",
-                         codename="yogi", product="yogi", tag="test-phone-y",
+                         codename="lab-gamma", product="lab-gamma", tag="test-phone-y",
                          hardware_id="44444444", serial="SYNTHSERY004"),
         ]
 
-        self.assertEqual([r.serial for r in match_device(records, "rango")], [SER_A])
-        self.assertEqual([r.serial for r in match_device(records, "MUSTANG")], [SER_B])
-        self.assertEqual([r.serial for r in match_device(records, "yogi")], ["SYNTHSERY004"])
+        self.assertEqual([r.serial for r in match_device(records, "lab-alpha")], [SER_A])
+        self.assertEqual([r.serial for r in match_device(records, "LAB-BETA")], [SER_B])
+        self.assertEqual([r.serial for r in match_device(records, "lab-gamma")], ["SYNTHSERY004"])
         self.assertEqual([r.serial for r in match_device(records, "pixel-10-pro-xl")], [SER_B])
 
         def fake_prop(serial: str, prop: str) -> str:
             if serial == "SYNTHSERK003" and prop == "ro.product.device":
-                return "kodiak"
+                return "lab-linux"
             return ""
 
-        kodiak_hits = match_device(records, "kodiak", prop_reader=fake_prop)
-        self.assertEqual([r.serial for r in kodiak_hits], ["SYNTHSERK003"])
+        linux_hits = match_device(records, "lab-linux", prop_reader=fake_prop)
+        self.assertEqual([r.serial for r in linux_hits], ["SYNTHSERK003"])
 
 
 class WirelessHelpersTests(unittest.TestCase):

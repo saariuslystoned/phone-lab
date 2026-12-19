@@ -25,7 +25,7 @@ def _resolved_adb() -> Adb:
     adb.tag = "pixel-10-pro-fold"
     adb.kind = "physical"
     adb.transport = "usb"
-    adb.device_codename = "rango"
+    adb.device_codename = "lab-alpha"
     adb.hardware_id = "abcd1234"
     adb._known_serials = {SYNTH_SER, SYNTH_WIFI}
     adb.shell = lambda *args, timeout=15: ""
@@ -38,9 +38,9 @@ class ParserFlagsTests(unittest.TestCase):
         for argv in (
             ["devices", "--wireless", "--json"],
             ["connect", SYNTH_WIFI, "--json"],
-            ["lock", "status", "--device", "rango", "--lock-dir", "/tmp/l", "--json"],
-            ["tap", "0", "#1", "--device", "rango", "--wireless", "--lock-owner", "a", "--lock-dir", "/tmp/l", "--no-lock", "--json"],
-            ["inventory", "--device", "rango", "--wireless", "--json"],
+            ["lock", "status", "--device", "lab-alpha", "--lock-dir", "/tmp/l", "--json"],
+            ["tap", "0", "#1", "--device", "lab-alpha", "--wireless", "--lock-owner", "a", "--lock-dir", "/tmp/l", "--no-lock", "--json"],
+            ["inventory", "--device", "lab-alpha", "--wireless", "--json"],
             ["cua", "demo", "--driver", "/bin/true", "--lock-owner", "a", "--no-lock", "--json"],
             ["trail", "record", "-", "--name", "t", "--driver", "/bin/true", "--treedump-jar", "/tmp/t.jar", "--lock-owner", "a", "--json"],
             ["trail", "replay", "t.json", "--driver", "/bin/true", "--treedump-jar", "/tmp/t.jar", "--no-lock", "--json"],
@@ -60,8 +60,8 @@ class CliSubcommandsJsonTests(unittest.TestCase):
             model="Pixel 10 Pro Fold",
             kind="physical",
             transport="usb",
-            codename="rango",
-            product="rango",
+            codename="lab-alpha",
+            product="lab-alpha",
             tag="pixel-10-pro-fold",
             hardware_id="abcd1234",
             transports=("usb", "wireless"),
@@ -172,23 +172,23 @@ class CliSubcommandsJsonTests(unittest.TestCase):
 
             # Smoky lock interoperability: adb_serial in lock JSON is redacted even without adb
             secret_serial = "SYNTHSMOKY12345"
-            (Path(tmp) / "kodiak.json").write_text(
+            (Path(tmp) / "lab-linux.json").write_text(
                 json.dumps(
                     {
                         "schema": "smoky.device-lock.v1",
-                        "device": "kodiak",
+                        "device": "lab-linux",
                         "owner": "lab",
                         "adb_serial": secret_serial,
                         "expires_at": "2099-01-01T00:00:00Z",
                     }
                 )
             )
-            kodiak_out = io.StringIO()
-            with contextlib.redirect_stdout(kodiak_out):
-                rc = main(["lock", "status", "--device-key", "kodiak", "--lock-dir", tmp, "--json"])
+            linux_out = io.StringIO()
+            with contextlib.redirect_stdout(linux_out):
+                rc = main(["lock", "status", "--device-key", "lab-linux", "--lock-dir", tmp, "--json"])
             self.assertEqual(rc, 0)
-            self.assertNotIn(secret_serial, kodiak_out.getvalue())
-            self.assertEqual(json.loads(kodiak_out.getvalue())["lock"]["adb_serial"], "<serial>")
+            self.assertNotIn(secret_serial, linux_out.getvalue())
+            self.assertEqual(json.loads(linux_out.getvalue())["lock"]["adb_serial"], "<serial>")
 
             rel_out = io.StringIO()
             with contextlib.redirect_stdout(rel_out):
@@ -234,7 +234,7 @@ class CliSubcommandsJsonTests(unittest.TestCase):
 
             tap = ("tap", "--xy", "10,20")
             self.assertEqual(run(*tap, "--lock-owner", "driver"), (4, "busy"))
-            lease = acquire_lock("rango", owner="driver", lock_dir=tmp)
+            lease = acquire_lock("lab-alpha", owner="driver", lock_dir=tmp)
             self.assertEqual(run(*tap), (4, "locked"))
             self.assertEqual(run(*tap, "--lock-owner", "other"), (4, "locked"))
             self.assertEqual(run(*tap, "--lock-owner", "driver"), (0, None))
@@ -242,14 +242,14 @@ class CliSubcommandsJsonTests(unittest.TestCase):
             self.assertEqual(run("stage-driver", "libtest.so", "--lock-owner", "driver"), (4, "busy"))
             processes += "shell 43 R llama-bench\n"
             self.assertEqual(run(*tap, "--lock-owner", "driver"), (4, "busy"))
-            self.assertEqual(lock_status("rango", lock_dir=tmp)["lock"]["lease_id"], lease["lease_id"])
+            self.assertEqual(lock_status("lab-alpha", lock_dir=tmp)["lock"]["lease_id"], lease["lease_id"])
             inputs = [c.args for c in adb.shell.call_args_list if c.args[0] == "input"]
             self.assertEqual(inputs, [("input", "-d", "0", "tap", "10", "20"), ("input", "-d", "0", "keyevent", "4")])
 
     def test_mutating_commands_enforce_guard_and_allow_no_lock(self):
         adb = _resolved_adb()
         with tempfile.TemporaryDirectory() as tmp:
-            acquire_lock("rango", owner="other-agent", lock_dir=tmp)
+            acquire_lock("lab-alpha", owner="other-agent", lock_dir=tmp)
 
             # 1. tap blocked (exit 4) when locked (even with --device-tag), allowed with --no-lock
             out = io.StringIO()
@@ -341,7 +341,7 @@ class CliSubcommandsJsonTests(unittest.TestCase):
                 self.assertTrue(json.loads(ok_out.getvalue())["ok"])
 
             # Ensure the foreign lock is still intact
-            self.assertTrue(lock_status("rango", lock_dir=tmp)["locked"])
+            self.assertTrue(lock_status("lab-alpha", lock_dir=tmp)["locked"])
 
 
 class AppControlTests(unittest.TestCase):
@@ -379,8 +379,8 @@ class AppControlTests(unittest.TestCase):
         files = [("pull", "/sdcard/file", "copy"), ("rm-staged", "/sdcard/Download/file")]
         for cmd in commands + files:
             self.assertEqual(self.cli(*cmd, "--owner", "pilot", status=4)["reason"], "busy")
-        self.assertFalse(lock_status("rango", lock_dir=self.tmp)["locked"])
-        lease = acquire_lock("rango", owner="pilot", lock_dir=self.tmp)
+        self.assertFalse(lock_status("lab-alpha", lock_dir=self.tmp)["locked"])
+        lease = acquire_lock("lab-alpha", owner="pilot", lock_dir=self.tmp)
         for cmd in commands + files:
             self.assertEqual(self.cli(*cmd, "--owner", "other", status=4)["reason"], "locked")
             self.assertEqual(self.cli(*cmd, status=4)["reason"], "locked")
@@ -390,7 +390,7 @@ class AppControlTests(unittest.TestCase):
         self.busy += "shell 78 R llama-server\n"
         for cmd in commands:
             self.assertEqual(self.cli(*cmd, "--owner", "pilot", status=4)["reason"], "busy")
-        self.assertEqual(lock_status("rango", lock_dir=self.tmp)["lock"]["lease_id"], lease["lease_id"])
+        self.assertEqual(lock_status("lab-alpha", lock_dir=self.tmp)["lock"]["lease_id"], lease["lease_id"])
 
     def test_failed_busy_probe_does_not_send_input(self):
         self.adb.shell.side_effect = AdbError(f"probe failed on {SYNTH_SER}")
@@ -398,7 +398,7 @@ class AppControlTests(unittest.TestCase):
         self.adb.shell.assert_called_once_with("ps", "-A")
 
     def test_double_tap_uses_one_device_shell_and_checks_coordinates(self):
-        acquire_lock("rango", owner="pilot", lock_dir=self.tmp)
+        acquire_lock("lab-alpha", owner="pilot", lock_dir=self.tmp)
         for interval, opts in ((80, []), (125, ["--interval-ms", "125"])):
             result = self.cli("double-tap", "10", "20", "--lock-owner", "pilot", *opts)
             self.assertEqual(result["interval_ms"], interval)

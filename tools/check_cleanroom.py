@@ -5,7 +5,7 @@ Scans tracked git files (or a target directory tree) and rejects:
 - Real Android USB/wireless TLS serials and non-test LAN `IP:port` endpoints
   (allowing `<serial>` placeholders, loopback, and RFC-5737 / RFC-3849 test nets)
 - IMEIs and MAC addresses
-- Alias-to-serial maps (`kodiak`, `yogi`, `mustang`, `rango` -> serial / IP)
+- Alias-to-serial maps (any device alias -> hardware identifier / IP)
 - Raw `runs/` or `*-runs/` outputs and non-doc screen captures
 - `/proc/<pid>/maps` memory-map dumps
 - Proprietary game trails, captures, or ROM artifacts
@@ -105,21 +105,8 @@ _SYNTH_MAPS_PATH_PREFIXES = (
 )
 
 _ALIAS_MAP_RE = re.compile(
-    r"""(?:^|[{,\s"'])(kodiak|yogi|mustang|rango)["']?\s*(?::|=|->|=>)\s*["']([A-Za-z0-9._:-]{6,})["']"""
-    r"""|(?:^|\s)(kodiak|yogi|mustang|rango)\s*(?:=|->|=>)\s*([A-Za-z0-9._:-]{6,})""",
-    re.I,
-)
-_BENIGN_ALIAS_TARGETS = frozenset(
-    {
-        "kodiak",
-        "yogi",
-        "mustang",
-        "rango",
-        "physical",
-        "wireless",
-        "emulator",
-        "unknown",
-    }
+    r"""(?:^|[{,\s"'])(?!noqa:)[a-zA-Z][\w.-]*["']?\s*(?:=>|->|:|=)\s*["']?"""
+    r"""((?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|[A-Za-z0-9]{10,24}|[A-Z0-9]{6,9})(?![\w.(-])"""
 )
 
 _TLS_SERIAL_RE = re.compile(r"\badb-([A-Za-z0-9._-]+)\._adb-tls-(?:connect|pairing)\._tcp\b")
@@ -127,7 +114,7 @@ _SERIAL_CONTEXT_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\badb\s+-s\s+['\"]?([A-Za-z0-9.<>{}$_:-]+)"),
     re.compile(r"\bANDROID_SERIAL\s*=\s*['\"]?([A-Za-z0-9.<>{}$_:-]+)"),
     re.compile(r"\b(?:ro\.serialno|ro\.boot\.serialno|persist\.sys\.serialno)\s*[:=]\s*\[?['\"]?([A-Za-z0-9.<>{}$_:-]+)"),
-    re.compile(r'"(?:adb_serial|usb_serial|device_serial|wireless_serial)"\s*:\s*"([^"]+)"'),
+    re.compile(r'"(?:adb_serial|fastboot_serial|usb_serial|device_serial|wireless_serial)"\s*:\s*"([^"]+)"'),
     re.compile(r"^\s*([A-Za-z0-9._:-]{6,})\s+device\s+usb:[0-9.-]+"),
 )
 _PIXEL_HW_SERIAL_RE = re.compile(r"\b\d{4}[0-9A-Z](?:FD|FF|FA|FZ)[A-Z0-9]{7}\b")
@@ -363,7 +350,7 @@ def scan_file(root: Path, rel_path: str) -> list[Violation]:
     maps_line_count = 0
 
     for lineno, line in enumerate(text.splitlines(), 1):
-        # Local host paths (/Users/<name> or /home/<name>)
+        # Local host paths
         m_host = _HOST_PATH_RE.search(line)
         if m_host:
             violations.append(
@@ -403,20 +390,20 @@ def scan_file(root: Path, rel_path: str) -> list[Violation]:
 
         # Alias-to-serial / alias-to-IP maps
         for m_alias in _ALIAS_MAP_RE.finditer(line):
-            alias = (m_alias.group(1) or m_alias.group(3) or "").lower()
-            target = (m_alias.group(2) or m_alias.group(4) or "").strip()
-            t_low = target.lower()
-            if (
-                t_low in _BENIGN_ALIAS_TARGETS
-                or t_low.startswith(("pixel-", "pixel_", "rango-", "mustang-", "kodiak-", "yogi-", "<"))
-            ):
+            target = m_alias.group(1)
+            if "." in target:
+                if _is_allowed_ipv4(target.partition(":")[0]):
+                    continue
+            elif not (re.search(r"\d", target) and re.search(r"[A-Za-z]", target)):
+                continue
+            if _is_allowed_serial_token(target, in_tests=in_tests):
                 continue
             violations.append(
                 Violation(
                     rel_path,
                     lineno,
                     "alias_to_serial_map",
-                    f"device alias {alias!r} mapped to concrete identifier ({_mask_token(target)})",
+                    "device alias mapped to concrete identifier",
                 )
             )
 

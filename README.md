@@ -98,7 +98,7 @@ phonelab lock release --owner ui-session
 - **Foldable posture & visual proof (Tier 1 #3):** `phonelab capture` strips multi-display PNG prefixes, rejects black/blank frames (`--assert-nonblack`), supports bursts, and resolves foldable cover/inner/active displays (`detect_posture`, `resolve_display`). `phonelab record` records MP4 clips via `screenrecord`, verifies streams with `ffprobe`, extracts a keyframe PNG, and cleans device temp files. `phonelab ssim` compares still PNGs or directories offline with Wang et al. luminance SSIM, shift alignment, and optional crops.
 - **Zero-a11y driving & `uiautomator` fallback (Tier 1 #4):** `tree`, `marks`, and `tap` automatically fall back to `uiautomator dump` XML (`--fallback-uiautomator` / `--no-fallback`) with a delimiter-safe parser and zero-width character stripping. Direct coordinate driving (`tap --xy`/`--pct`, `drag`, `swipe`, `key`, `launch` with `am start` error diagnostics, `dismiss-modals`, and `drag`/`xy`/`pct` trail steps) drives apps without an accessibility tree.
 - **Driver staging & verification (Tier 2 #7):** `phonelab stage-driver` verifies pure-Python ELF32/ELF64 16 KiB `PT_LOAD` alignment (with Zip-Slip-safe `.apk`/`.adpkg.zip` `.so` scanning) and SHA-256 digests when staging to `/sdcard/Download/` or a debuggable `run-as` container. `phonelab check-maps` inspects `/proc/<pid>/maps` (`run-as` -> `shell` -> `su -c`) and flags SwiftShader/pastel/stock vendor Vulkan fallbacks; `phonelab verify-apk` checks `pm path` + `sha256sum`.
-- **Packaging, resolver, dedupe & locks (Tier 1 #1, #5):** Installable via `pip install -e .` / `pipx install .` (`phonelab` console script + `python3 -m phonelab`), standardized `--json` output, friendly device aliases (`--device rango`), USB-over-Wi-Fi deduplication, `phonelab connect`, and cooperative exclusive device locking (`phonelab lock`) with live busy-process checks.
+- **Packaging, resolver, dedupe & locks (Tier 1 #1, #5):** Installable via `pip install -e .` / `pipx install .` (`phonelab` console script + `python3 -m phonelab`), standardized `--json` output, friendly device aliases (`--device lab-alpha`), USB-over-Wi-Fi deduplication, `phonelab connect`, and cooperative exclusive device locking (`phonelab lock`) with live busy-process checks.
 - **Unrooted vitals & fault forensics (Tier 1 #2, Tier 2 #6):** `phonelab vitals` and `phonelab bench` collect battery/power (mW/mJ), HAL thermal zones, `SurfaceFlinger --latency`, `gfxinfo framestats`, and GPU devfreq with `--wait-cool`, `--require-unplugged`, `--taskset`, and brightness save/restore; `phonelab faults` captures before/after `logcat`/`dropbox`/kernel/PVR deltas and preflight stuck-GPU checks.
 
 Other agents' emulators, phones, and phone-lab instances can share the
@@ -119,6 +119,12 @@ not refused. See [plans/shared-machine-instances.md](plans/shared-machine-instan
 - [skills/phone-lab-verify/SKILL.md](skills/phone-lab-verify/SKILL.md) — the verification loop
 - [skills/phone-lab-journey/SKILL.md](skills/phone-lab-journey/SKILL.md) — plain-English journey → trail once → replays with no LLM
 - [skills/adaptive/SKILL.md](skills/adaptive/SKILL.md) — Google's Android "make app adaptive" skill
+
+## Lab-only provisioning
+
+[Pool roles, guarded fastboot and offline init_boot overlays](docs/provisioning.md)
+are opt-in. Unlisted devices and entries without `role: "lab"` cannot use the
+new device commands. Use `--dry-run` to check a plan without contacting USB.
 
 ## License
 

@@ -94,7 +94,7 @@ class CleanroomScannerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "aliases.json").write_text(
-                json.dumps({"rango": serial, "kodiak": lan_ip}),
+                json.dumps({"lab-alpha": serial, "lab-linux": lan_ip}),
                 encoding="utf-8",
             )
             violations = check_cleanroom.scan_tree(root)
@@ -107,6 +107,14 @@ class CleanroomScannerTests(unittest.TestCase):
             formatted = "\n".join(v.format() for v in violations)
             self.assertNotIn(serial, formatted)
             self.assertNotIn(imei, formatted)
+
+    def test_generic_alias_and_fastboot_serial_are_independently_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pool.json").write_text(json.dumps({"fastboot_serial": "SYNTH-ID"}))
+            (root / "aliases.json").write_text(json.dumps({"lab-alpha": "ABC" + "123"}))
+            rules = {v.rule for v in check_cleanroom.scan_tree(root)}
+            self.assertEqual(rules, {"alias_to_serial_map", "android_serial"})
 
     def test_rejects_runs_maps_blobs_game_trails_silicon_profiles_and_host_paths(self):
         host_mac_path = "/" + "Users/" + "alice/Developer/repo"
