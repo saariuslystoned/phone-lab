@@ -78,10 +78,14 @@ class PoolDeviceEntry:
     model: str = ""
     codename: str = ""
     product: str = ""
-    role: str = ""
+    role: str = "personal"
     ssh_target: str = field(default="", repr=False)
     ssh_strict_host_key_checking: bool = True
     serial: str = field(default="", repr=False)
+    os_role: str = ""
+    preferred_slot: str = ""
+    adb_serial: str = field(default="", repr=False)
+    fastboot_serial: str = field(default="", repr=False)
 
 
 @dataclass
@@ -196,7 +200,7 @@ def match_device(
     *,
     prop_reader: PropReader | None = None,
 ) -> list[DeviceRecord]:
-    """Resolve a friendly query (`rango`, `kodiak`, `yogi`, `mustang`, model, or tag) against `records`."""
+    """Resolve a friendly query (codename, product, model, tag or hardware ID)."""
     q = _norm_alias(query)
     if not q:
         return []
@@ -358,8 +362,13 @@ def load_pool_config(pool_config: str | Path | None = None) -> PoolConfig:
         codename = str(item.get("codename") or alias).strip()
         product = str(item.get("product") or codename).strip()
         model = str(item.get("model") or codename).strip()
-        role = str(item.get("role") or "").strip()
-        serial = str(item.get("serial") or "").strip()
+        for name, choices in (("role", ("lab", "personal")), ("os_role", ("android", "linux")),
+                              ("preferred_slot", ("a", "b"))):
+            if name in item and item[name] not in choices:
+                raise AdbError(f"pool config {name} must be {' or '.join(choices)}")
+        for name in ("serial", "adb_serial", "fastboot_serial"):
+            if not isinstance(item.get(name, ""), str):
+                raise AdbError(f"pool config {name} must be a string")
         entries.append(
             PoolDeviceEntry(
                 alias=alias,
@@ -367,13 +376,35 @@ def load_pool_config(pool_config: str | Path | None = None) -> PoolConfig:
                 model=model,
                 codename=codename,
                 product=product,
-                role=role,
+                role=item.get("role", "personal"),
+                os_role=item.get("os_role", ""),
+                preferred_slot=item.get("preferred_slot", ""),
                 ssh_target=ssh_target,
                 ssh_strict_host_key_checking=strict_hk,
-                serial=serial,
+                serial=item.get("serial", "").strip(),
+                adb_serial=item.get("adb_serial", "").strip(),
+                fastboot_serial=item.get("fastboot_serial", "").strip(),
             )
         )
     return PoolConfig(host=host, devices=tuple(entries))
+
+
+def assert_lab_device(serial: str | None, pool_config: PoolConfig | str | Path | None) -> PoolDeviceEntry:
+    """Authorize an exact, unambiguous local identifier. Never discover a device."""
+    if not serial or not serial.strip():
+        raise AdbError("an explicit --serial is required")
+    if serial.startswith(("-", "usb:", "model:", "product:", "device:")) or any(c.isspace() for c in serial):
+        raise AdbError("--serial must be an exact device serial, not a transport selector")
+    config = pool_config if isinstance(pool_config, PoolConfig) else load_pool_config(pool_config)
+    matches = [entry for entry in config.devices
+               if serial in (entry.serial, entry.adb_serial, entry.fastboot_serial)]
+    if not matches:
+        raise AdbError("--serial is not listed in the pool config")
+    if len(matches) != 1:
+        raise AdbError("--serial is ambiguous in the pool config")
+    if matches[0].role != "lab":
+        raise AdbError("refusing non-lab device: explicit role 'lab' required")
+    return matches[0]
 
 
 def parse_fastboot_devices(text: str) -> list[dict[str, str]]:
@@ -437,7 +468,7 @@ def list_fastboot_devices(
     if proc.returncode != 0:
         return []
 
-    by_serial = {e.serial: e for e in pool_entries if e.serial}
+    by_serial = {e.fastboot_serial or e.serial: e for e in pool_entries if e.fastboot_serial or e.serial}
     records: list[DeviceRecord] = []
     for row in parse_fastboot_devices(proc.stdout):
         fb_serial = row["serial"]

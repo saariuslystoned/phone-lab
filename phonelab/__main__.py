@@ -40,6 +40,7 @@ from .lock import (
     release_lock,
     renew_lock,
 )
+from .provisioning import handle_provisioning_cli, register_provisioning_cli
 from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
@@ -243,10 +244,11 @@ def run_tap(adb, dumper, args, packages: tuple[str, ...]) -> tuple[int, dict]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="phonelab", description="phone-lab: watch and drive Android displays.")
     sub = parser.add_subparsers(dest="command", required=True)
+    register_provisioning_cli(sub)
     device = argparse.ArgumentParser(add_help=False)
     device.add_argument("--serial", help="device serial; also read from ANDROID_SERIAL")
     device.add_argument("--model", help='pick the device by model name, e.g. "Pixel 10 Pro Fold"')
-    device.add_argument("--device", help="pick the device by codename, product, model, or tag (e.g. rango)")
+    device.add_argument("--device", help="pick the device by codename, product, model, or tag (e.g. lab-alpha)")
     device.add_argument("--allow-emulators", action="store_true",
                         help="let an emulator-* device be chosen implicitly (never the default on a shared machine)")
     device.add_argument("--wireless", action="store_true",
@@ -622,6 +624,15 @@ def _handle_lock(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command in ("fastboot", "provision-android", "patch-init-boot"):
+        try:
+            receipt = handle_provisioning_cli(args)
+        except (AdbError, ValueError) as exc:
+            return _emit_error(args, str(exc), code=2)
+        except OSError as exc:
+            return _emit_error(args, f"file operation failed: {exc.strerror}", code=1)
+        _emit_json({"ok": True, "command": args.command, "dry_run": args.dry_run, **receipt})
+        return 0
     if args.command == "devices":
         return _handle_devices(args)
     if args.command == "connect":

@@ -223,11 +223,11 @@ class LockLifecycleTests(unittest.TestCase):
             lock_dir = Path(tmp) / "locks"
             lock_dir.mkdir(mode=0o700)
             secret = "SYNTHSECRET999"
-            (lock_dir / "kodiak.json").write_text(
+            (lock_dir / "lab-linux.json").write_text(
                 json.dumps(
                     {
                         "schema": "smoky.device-lock.v1",
-                        "device": "kodiak",
+                        "device": "lab-linux",
                         "owner": "bench-owner",
                         "adb_serial": secret,
                         "command": f"adb -s {secret} shell test",
@@ -235,10 +235,10 @@ class LockLifecycleTests(unittest.TestCase):
                     }
                 )
             )
-            (lock_dir / "quarantine-kodiak.json").write_text(
+            (lock_dir / "quarantine-lab-linux.json").write_text(
                 json.dumps({"reason": f"thermal fault on {secret}", "serial": secret})
             )
-            st = lock_status("kodiak", lock_dir=lock_dir)
+            st = lock_status("lab-linux", lock_dir=lock_dir)
             dumped = json.dumps(st)
             self.assertNotIn(secret, dumped)
             self.assertEqual(st["lock"]["adb_serial"], "<serial>")
@@ -269,11 +269,11 @@ class GuardAndBusyTests(unittest.TestCase):
         self.assertEqual(key, "pixel-10-pro-fold")
         self.assertNotIn(adb_fallback.serial, key)
 
-        adb_codename = _FakeAdb(device_codename="kodiak")
-        self.assertEqual(device_lock_key(adb_codename), "kodiak")
+        adb_codename = _FakeAdb(device_codename="lab-linux")
+        self.assertEqual(device_lock_key(adb_codename), "lab-linux")
 
-        adb_collision = _FakeAdb(device_codename="rango", lock_key="rango-deadbe")
-        self.assertEqual(device_lock_key(adb_collision), "rango-deadbe")
+        adb_collision = _FakeAdb(device_codename="lab-alpha", lock_key="lab-alpha-deadbe")
+        self.assertEqual(device_lock_key(adb_collision), "lab-alpha-deadbe")
 
     def test_check_busy_processes(self):
         ps_out = (
