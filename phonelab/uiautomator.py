@@ -231,27 +231,47 @@ def parse_uiautomator_xml(xml_text: str, *, logical_id: int = 0) -> dict[str, An
     return tree
 
 
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+
 def dump_uiautomator_tree(
     adb: Adb,
     *,
     logical_id: int = 0,
     device_path: str = "/data/local/tmp/phonelab_a11y.xml",
     timeout: float = 15.0,
+    lock_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run `adb shell uiautomator dump`, parse XML into a phone-lab tree dict, and always remove the temp file."""
+    """Run `adb shell uiautomator dump`, parse XML into a phone-lab tree dict, and always remove the temp file.
+
+    Serializes UiAutomation access per device even within an active exclusive lease whenever a lock root
+    or device lock key is active.
+    """
+    import os
+    from .lock import uiautomation_guard
+
+    has_device_identity = bool(
+        getattr(adb, "lock_key", "") or getattr(adb, "device_codename", "")
+    )
+    use_guard = bool(lock_dir is not None or os.environ.get("PHONELAB_LOCK_DIR") or has_device_identity)
+    guard_ctx = uiautomation_guard(adb, lock_dir=lock_dir) if use_guard else nullcontext()
+
     t0 = time.monotonic()
-    try:
-        dump_out = adb.shell("uiautomator", "dump", device_path, timeout=timeout)
-        if dump_out and "ERROR:" in dump_out:
-            raise UiautomatorError(adb.redact(f"uiautomator dump failed: {dump_out.strip()[:200]}"))
-        xml_text = adb.shell("cat", device_path, timeout=timeout)
-    except AdbError as exc:
-        raise UiautomatorError(adb.redact(str(exc))) from None
-    finally:
+    with guard_ctx:
         try:
-            adb.shell("rm", "-f", device_path, timeout=5.0)
-        except Exception:
-            pass
+            dump_out = adb.shell("uiautomator", "dump", device_path, timeout=timeout)
+            if dump_out and "ERROR:" in dump_out:
+                raise UiautomatorError(adb.redact(f"uiautomator dump failed: {dump_out.strip()[:200]}"))
+            xml_text = adb.shell("cat", device_path, timeout=timeout)
+        except AdbError as exc:
+            raise UiautomatorError(adb.redact(str(exc))) from None
+        finally:
+            try:
+                adb.shell("rm", "-f", device_path, timeout=5.0)
+            except Exception:
+                pass
 
     tree = parse_uiautomator_xml(xml_text, logical_id=logical_id)
     tree["cost_ms"] = round((time.monotonic() - t0) * 1000)
@@ -261,9 +281,16 @@ def dump_uiautomator_tree(
 class UiautomatorDumper:
     """TreeDumper-compatible adapter backed by `dump_uiautomator_tree`."""
 
-    def __init__(self, adb: Adb, *, device_path: str = "/data/local/tmp/phonelab_a11y.xml") -> None:
+    def __init__(
+        self,
+        adb: Adb,
+        *,
+        device_path: str = "/data/local/tmp/phonelab_a11y.xml",
+        lock_dir: str | Path | None = None,
+    ) -> None:
         self.adb = adb
         self.device_path = device_path
+        self.lock_dir = lock_dir
 
     def start(self) -> dict[str, Any]:
         return {"ok": True, "source": "uiautomator"}
@@ -273,6 +300,11 @@ class UiautomatorDumper:
 
     def tree(self, logical_id: int) -> dict[str, Any]:
         try:
-            return dump_uiautomator_tree(self.adb, logical_id=logical_id, device_path=self.device_path)
+            return dump_uiautomator_tree(
+                self.adb,
+                logical_id=logical_id,
+                device_path=self.device_path,
+                lock_dir=self.lock_dir,
+            )
         except UiautomatorError as exc:
             return {"ok": False, "source": "uiautomator", "display_id": logical_id, "error": self.adb.redact(str(exc))}
