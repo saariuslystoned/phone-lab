@@ -13,9 +13,16 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from .adb import Adb, AdbError
+from .evidence import (
+    CLAIM_LIBRARY_LOADED,
+    DEFAULT_MAX_AGE_S,
+    VALID_CLAIMS,
+    evaluate_evidence,
+    is_fallback_library_path,
+)
 from .trails import PACKAGE_RE
 
 PT_LOAD = 1
@@ -488,12 +495,23 @@ def _maps_denied(text: str) -> bool:
 
 
 def _is_fallback_library(path: str) -> bool:
-    low = path.lower()
-    if "swiftshader" in low or "pastel" in low:
-        return True
-    if _VENDOR_VULKAN_RE.search(path):
-        return True
-    return False
+    return is_fallback_library_path(path)
+
+
+def _extract_mapped_paths(maps_text: str) -> list[str]:
+    seen_paths: list[str] = []
+    seen_set: set[str] = set()
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        mapped = parts[5].strip()
+        if not mapped or mapped.startswith("["):
+            continue
+        if mapped not in seen_set:
+            seen_set.add(mapped)
+            seen_paths.append(mapped)
+    return seen_paths
 
 
 def check_maps(
@@ -502,8 +520,24 @@ def check_maps(
     lib_pattern: str,
     *,
     pid: int | None = None,
+    evidence_mode: bool = False,
+    claim: str = CLAIM_LIBRARY_LOADED,
+    best_effort: bool = False,
+    observations: Sequence[Mapping[str, Any]] | None = None,
+    expected_pid: int | None = None,
+    launch_id: str | None = None,
+    expected_launch_id: str | None = None,
+    observed_at_epoch: float | None = None,
+    now_epoch: float | None = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
 ) -> dict[str, Any]:
-    """Read `/proc/<pid>/maps` (`run-as` -> `shell` -> `su -c`), verify `lib_pattern`, and flag fallback libs."""
+    """Read `/proc/<pid>/maps`, verify `lib_pattern`, and flag fallback libs.
+
+    Legacy mode (`evidence_mode=False`) preserves the existing `run-as -> shell -> su`
+    chain and return shape. Non-root evidence mode (`evidence_mode=True`) NEVER
+    escalates privileges via `su` and reports `claim`, `verdict`, and
+    `evidence_tier` separately.
+    """
     pkg = _validate_package(package)
     if not lib_pattern:
         raise StagingError("lib_pattern must be non-empty")
@@ -511,6 +545,105 @@ def check_maps(
         pat_re = re.compile(lib_pattern)
     except re.error:
         pat_re = re.compile(re.escape(lib_pattern))
+
+    if evidence_mode and observations is not None:
+        return evaluate_evidence(
+            package=pkg,
+            lib_pattern=lib_pattern,
+            claim=claim,
+            pid=pid,
+            expected_pid=expected_pid,
+            launch_id=launch_id,
+            expected_launch_id=expected_launch_id,
+            access_method="external",
+            observations=observations,
+            now_epoch=now_epoch,
+            max_age_s=max_age_s,
+            best_effort=best_effort,
+        )
+
+    if evidence_mode:
+        try:
+            resolved_pid = pid if pid is not None else _resolve_pid(adb, pkg)
+        except StagingError as exc:
+            return evaluate_evidence(
+                package=pkg,
+                lib_pattern=lib_pattern,
+                claim=claim,
+                pid=None,
+                expected_pid=expected_pid,
+                launch_id=launch_id,
+                expected_launch_id=expected_launch_id,
+                access_method=None,
+                denied=True,
+                denial_reason=str(exc),
+                observed_at_epoch=observed_at_epoch,
+                now_epoch=now_epoch,
+                max_age_s=max_age_s,
+                best_effort=best_effort,
+            )
+        if isinstance(resolved_pid, bool) or not isinstance(resolved_pid, int) or resolved_pid <= 0:
+            raise StagingError(f"invalid pid: {resolved_pid!r}")
+
+        maps_path = f"/proc/{resolved_pid}/maps"
+        # Non-root evidence mode NEVER attempts `su` privilege escalation.
+        non_root_attempts: list[tuple[str, tuple[str, ...]]] = [
+            ("run-as", ("run-as", pkg, "cat", maps_path)),
+            ("shell", ("cat", maps_path)),
+        ]
+        maps_text: str | None = None
+        access_method: str | None = None
+        for method, cmd in non_root_attempts:
+            try:
+                out = adb.shell(*cmd, timeout=15.0)
+            except AdbError:
+                continue
+            if out and not _maps_denied(out):
+                maps_text = out
+                access_method = method
+                break
+
+        if maps_text is None or access_method is None:
+            return evaluate_evidence(
+                package=pkg,
+                lib_pattern=lib_pattern,
+                claim=claim,
+                pid=resolved_pid,
+                expected_pid=expected_pid,
+                launch_id=launch_id,
+                expected_launch_id=expected_launch_id,
+                access_method=None,
+                denied=True,
+                denial_reason=(
+                    f"non-root access denied for {maps_path} ({pkg}) via run-as/shell; "
+                    "privilege escalation is disabled"
+                ),
+                observed_at_epoch=observed_at_epoch,
+                now_epoch=now_epoch,
+                max_age_s=max_age_s,
+                best_effort=best_effort,
+            )
+
+        seen_paths = _extract_mapped_paths(maps_text)
+        matched_paths = [p for p in seen_paths if pat_re.search(p)]
+        fallback_libraries = [p for p in seen_paths if _is_fallback_library(p)]
+        return evaluate_evidence(
+            package=pkg,
+            lib_pattern=lib_pattern,
+            claim=claim,
+            pid=resolved_pid,
+            expected_pid=expected_pid,
+            launch_id=launch_id,
+            expected_launch_id=expected_launch_id,
+            access_method=access_method,
+            source="proc_maps",
+            matched_paths=matched_paths,
+            fallback_libraries=fallback_libraries,
+            observed_at_epoch=observed_at_epoch,
+            now_epoch=now_epoch,
+            max_age_s=max_age_s,
+            best_effort=best_effort,
+        )
 
     resolved_pid = pid if pid is not None else _resolve_pid(adb, pkg)
     if isinstance(resolved_pid, bool) or not isinstance(resolved_pid, int) or resolved_pid <= 0:
@@ -523,8 +656,8 @@ def check_maps(
         ("su", ("su", "-c", shlex.quote(f"cat {maps_path}"))),
     ]
 
-    maps_text: str | None = None
-    access_method: str | None = None
+    maps_text = None
+    access_method = None
     for method, cmd in attempts:
         try:
             out = adb.shell(*cmd, timeout=15.0)
@@ -541,19 +674,7 @@ def check_maps(
             code="MAPS_ACCESS_DENIED",
         )
 
-    seen_paths: list[str] = []
-    seen_set: set[str] = set()
-    for line in maps_text.splitlines():
-        parts = line.split(None, 5)
-        if len(parts) < 6:
-            continue
-        mapped = parts[5].strip()
-        if not mapped or mapped.startswith("["):
-            continue
-        if mapped not in seen_set:
-            seen_set.add(mapped)
-            seen_paths.append(mapped)
-
+    seen_paths = _extract_mapped_paths(maps_text)
     matched_paths = [p for p in seen_paths if pat_re.search(p)]
     fallback_libraries = [p for p in seen_paths if _is_fallback_library(p)]
     loaded = bool(matched_paths)
@@ -603,6 +724,22 @@ def register_staging_cli(subparsers: Any, device_parent: argparse.ArgumentParser
     mp.add_argument("package", help="target package name")
     mp.add_argument("lib_pattern", help="regex or substring matching expected driver .so")
     mp.add_argument("--pid", type=int, help="explicit process pid (default: resolved via pidof)")
+    mp.add_argument(
+        "--evidence",
+        action="store_true",
+        help="non-root evidence mode (never runs su; separates claim, verdict, and evidence_tier)",
+    )
+    mp.add_argument(
+        "--claim",
+        choices=VALID_CLAIMS,
+        default=CLAIM_LIBRARY_LOADED,
+        help="claim to verify in --evidence mode (default: library_loaded)",
+    )
+    mp.add_argument(
+        "--best-effort",
+        action="store_true",
+        help="in --evidence mode, exit 0 on unavailable while keeping verified=false (fallback still fails)",
+    )
     _add_json_flag(mp)
 
     vp = subparsers.add_parser("verify-apk", help="verify installed APK path and SHA-256 on device", parents=[device_parent])
@@ -634,10 +771,20 @@ def handle_staging_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | No
         elif cmd == "rm-staged":
             res = rm_staged(adb, args.remote_path, expected_sha256=args.expected_sha256)
         elif cmd == "check-maps":
-            res = check_maps(adb, args.package, args.lib_pattern, pid=args.pid)
+            res = check_maps(
+                adb,
+                args.package,
+                args.lib_pattern,
+                pid=args.pid,
+                evidence_mode=bool(getattr(args, "evidence", False)),
+                claim=getattr(args, "claim", CLAIM_LIBRARY_LOADED),
+                best_effort=bool(getattr(args, "best_effort", False)),
+            )
         else:
             res = verify_installed_apk(adb, args.package, expected_sha256=args.expected_sha256)
         print(adb.redact(json.dumps(res, indent=2)))
+        if cmd == "check-maps" and "exit_code" in res:
+            return int(res["exit_code"])
         return 0 if res["ok"] else 1
     except (StagingError, AdbError, OSError) as exc:
         err_msg = adb.redact(str(exc))
