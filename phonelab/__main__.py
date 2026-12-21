@@ -39,6 +39,7 @@ from .lock import (
     reconcile_lock,
     release_lock,
     renew_lock,
+    run_under_lock,
 )
 from .provisioning import handle_provisioning_cli, register_provisioning_cli
 from .record import handle_record_cli, register_record_cli
@@ -296,7 +297,7 @@ def build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
 
     lck = sub.add_parser("lock", help="manage cooperative device locks", parents=[])
     lck_sub = lck.add_subparsers(dest="lock_command", required=True)
-    for lock_sub_name in ("status", "acquire", "renew", "release", "reconcile"):
+    for lock_sub_name in ("status", "acquire", "renew", "release", "reconcile", "run"):
         register_typed_command(lck_sub, TYPED_SPECS_BY_PATH[("lock", lock_sub_name)], parents=[device])
 
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("inventory",)], parents=[device])
@@ -497,37 +498,65 @@ def _handle_connect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_lock_error(args: argparse.Namespace, exc: LockError, adb: Adb | None = None) -> int:
+    extra: dict[str, object] = {"reason": exc.reason}
+    if exc.retryable is not None:
+        extra["retryable"] = exc.retryable
+    if exc.suggestion is not None:
+        extra["suggestion"] = exc.suggestion
+    if exc.next_action is not None:
+        extra["next_action"] = exc.next_action
+    code = getattr(exc, "exit_code", 4)
+    return _emit_error(args, str(exc), code=code, adb=adb, **extra)
+
+
+def _strip_lock_secret_fields(payload: dict) -> dict:
+    return {k: v for k, v in payload.items() if k not in ("lease_token", "token", "token_sha256")}
+
+
 def _handle_lock(args: argparse.Namespace) -> int:
     adb: Adb | None = None
     pool_config = getattr(args, "pool_config", None)
+    device_key_arg = getattr(args, "device_key", None)
+    has_selector = bool(args.serial or args.model or args.device)
+    if device_key_arg and has_selector:
+        return _emit_error(
+            args,
+            "--device-key cannot be combined with --device, --model, or --serial",
+            code=2,
+            reason="ambiguous_selector",
+            retryable=False,
+            next_action="pass either --device-key or one device selector, not both",
+        )
     try:
-        if getattr(args, "device_key", None):
-            key = device_lock_key(args.device_key)
+        pool_host = load_pool_config(pool_config).host
+    except AdbError:
+        pool_host = ""
+    try:
+        if device_key_arg:
+            key = device_lock_key(device_key_arg)
         else:
             try:
                 adb = _resolve_adb(args)
                 key = device_lock_key(adb)
-            except AdbError:
-                if not args.device:
+            except AdbError as exc:
+                if "ambiguous" in str(exc).casefold() or not args.device:
                     raise
                 pool_key = resolve_pool_lock_key(args.device, pool_config=pool_config)
                 if not pool_key:
                     raise
                 key = device_lock_key(pool_key)
     except AdbError as exc:
-        return _emit_error(args, str(exc), code=2, adb=adb)
+        reason = "ambiguous_selector" if "ambiguous" in str(exc).casefold() or "authorized" in str(exc).casefold() else "device_error"
+        return _emit_error(args, str(exc), code=2, adb=adb, reason=reason, retryable=False)
 
     owner = args.lock_owner
     lock_dir = getattr(args, "lock_dir", None)
     try:
         if args.lock_command == "status":
-            res = lock_status(key, lock_dir=lock_dir)
-            try:
-                host_tag = load_pool_config(pool_config).host
-            except AdbError:
-                host_tag = ""
-            if host_tag:
-                res["host"] = host_tag
+            res = lock_status(key, lock_dir=lock_dir, pool_host=pool_host or None)
+            if pool_host:
+                res["host"] = pool_host
             if args.json:
                 _emit_json({"ok": True, **res}, adb)
             else:
@@ -550,13 +579,15 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 force=args.force,
                 pid=args.pid,
                 default_pid=os.getppid(),
+                pool_host=pool_host or None,
                 process_start_token=getattr(args, "process_start_token", None),
                 workload=getattr(args, "workload", None),
             )
+            safe_info = _strip_lock_secret_fields(lock_info)
             if args.json:
-                _emit_json({"ok": True, "lock": lock_info}, adb)
+                _emit_json({"ok": True, "lock": safe_info}, adb)
             else:
-                print(f"{lock_info['device']}: acquired by {lock_info['owner']} until {lock_info['expires_at']}")
+                print(f"{safe_info['device']}: acquired by {safe_info['owner']} until {safe_info['expires_at']}")
             return 0
         if args.lock_command == "renew":
             lock_info = renew_lock(
@@ -564,12 +595,14 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 owner=owner,
                 ttl_s=args.ttl,
                 lock_dir=lock_dir,
+                pool_host=pool_host or None,
                 workload=getattr(args, "workload", None),
             )
+            safe_info = _strip_lock_secret_fields(lock_info)
             if args.json:
-                _emit_json({"ok": True, "lock": lock_info}, adb)
+                _emit_json({"ok": True, "lock": safe_info}, adb)
             else:
-                print(f"{lock_info['device']}: renewed for {lock_info['owner']} until {lock_info['expires_at']}")
+                print(f"{safe_info['device']}: renewed for {safe_info['owner']} until {safe_info['expires_at']}")
             return 0
         if args.lock_command == "release":
             res = release_lock(key, owner=owner, lock_dir=lock_dir, force=args.force)
@@ -592,8 +625,42 @@ def _handle_lock(args: argparse.Namespace) -> int:
             else:
                 print(f"{res['device']}: reconciled by {res['owner']} ({res['reason']})")
             return 0
+        if args.lock_command == "run":
+            raw_cmd = list(getattr(args, "run_cmd", None) or [])
+            if raw_cmd and raw_cmd[0] == "--":
+                raw_cmd = raw_cmd[1:]
+            if not raw_cmd:
+                return _emit_error(
+                    args,
+                    "lock run requires a command after --",
+                    code=2,
+                    adb=adb,
+                    reason="invalid_command",
+                    retryable=False,
+                    next_action="pass the child command after `--`, e.g. `phonelab lock run --device <dev> -- <cmd>`",
+                )
+            res = run_under_lock(
+                key,
+                raw_cmd,
+                owner=owner,
+                lock_dir=lock_dir,
+                ttl_s=args.ttl,
+                wait_timeout_s=args.wait_timeout,
+                heartbeat_interval_s=args.heartbeat_interval,
+                grace_s=args.grace_s,
+                workload=getattr(args, "workload", None),
+                pool_host=pool_host or None,
+                stdout=sys.stderr if args.json else None,
+                require_lab_role=True,
+                pool_config=pool_config,
+                device_selector=args.device or args.model,
+                device_serial=args.serial or (adb.serial if adb is not None else None),
+            )
+            if args.json:
+                _emit_json(res, adb)
+            return int(res["exit_code"])
     except LockError as exc:
-        return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+        return _emit_lock_error(args, exc, adb=adb)
     return 2
 
 
@@ -730,7 +797,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 rc = handler(args, adb, device_dir)
                 return rc if rc is not None else 2
         except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+            return _emit_lock_error(args, exc, adb=adb)
     staging_rc = handle_staging_cli(args, adb, device_dir)
     if staging_rc is not None:
         return staging_rc
@@ -755,7 +822,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(adb.redact(json.dumps(res, indent=2)))
                 return 0
         except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+            return _emit_lock_error(args, exc, adb=adb)
         except (DriveError, ValueError, AdbError) as exc:
             return _emit_error(args, str(exc), code=1, adb=adb)
     if args.command == "tree":
@@ -811,7 +878,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(adb.redact(json.dumps(result, indent=2)))
             return code
         except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+            return _emit_lock_error(args, exc, adb=adb)
         except (TreeError, AdbError) as exc:
             return _emit_error(args, str(exc), code=1, adb=adb)
         finally:
@@ -856,7 +923,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 return run_demo(adb, CuaDriver(adb, Path(args.driver)), registry,
                                 args.duration, args.tap_every, not args.no_taps)
         except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+            return _emit_lock_error(args, exc, adb=adb)
     if args.command == "trail":
         from .replay import AdbBackend, record, replay
 
@@ -953,7 +1020,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                         apps=getattr(args, "app", []),
                     )
         except LockError as exc:
-            return _emit_error(args, str(exc), code=4, adb=adb, reason=exc.reason)
+            return _emit_lock_error(args, exc, adb=adb)
         except Exception as exc:
             return _emit_error(args, str(exc), code=1, adb=adb)
     if args.command == "vitals":

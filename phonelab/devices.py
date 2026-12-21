@@ -596,24 +596,100 @@ def list_devices(
     return records
 
 
+def resolve_pool_entry(
+    *,
+    query: str | None = None,
+    serial: str | None = None,
+    pool_config: PoolConfig | str | Path | None = None,
+) -> PoolDeviceEntry | None:
+    """Resolve `query` or `serial` unambiguously against `pool.json`; raise `AdbError` on ambiguity."""
+    cfg = pool_config if isinstance(pool_config, PoolConfig) else load_pool_config(pool_config)
+    if serial:
+        s_clean = serial.strip()
+        matches = [
+            entry
+            for entry in cfg.devices
+            if s_clean in (entry.serial, entry.adb_serial, entry.fastboot_serial)
+        ]
+        if len(matches) > 1:
+            raise AdbError("ambiguous device selector: serial matches multiple pool entries")
+        return matches[0] if matches else None
+
+    if not query:
+        return None
+    q = _norm_alias(query)
+    if not q:
+        return None
+    matches = []
+    for entry in cfg.devices:
+        candidates = (
+            entry.alias,
+            entry.codename,
+            entry.product,
+            entry.model,
+            device_tag(entry.codename or entry.alias),
+            device_tag(entry.model),
+        )
+        if any(c and _norm_alias(c) == q for c in candidates):
+            matches.append(entry)
+    if len(matches) > 1:
+        names = ", ".join(m.alias for m in matches)
+        raise AdbError(f"ambiguous device selector {query!r} matches multiple pool entries: {names}")
+    return matches[0] if matches else None
+
+
+def assert_lab_role_for_exec(
+    *,
+    device_key: str | None = None,
+    query: str | None = None,
+    serial: str | None = None,
+    pool_config: PoolConfig | str | Path | None = None,
+) -> PoolDeviceEntry:
+    """Authorize arbitrary child-command execution (`lock run`) strictly for explicit `role == 'lab'` entries."""
+    cfg = pool_config if isinstance(pool_config, PoolConfig) else load_pool_config(pool_config)
+    entry: PoolDeviceEntry | None = None
+    if serial:
+        entry = resolve_pool_entry(serial=serial, pool_config=cfg)
+    if entry is None and query:
+        entry = resolve_pool_entry(query=query, pool_config=cfg)
+    if entry is None and device_key:
+        entry = resolve_pool_entry(query=device_key, pool_config=cfg)
+    if entry is None:
+        raise AdbError(
+            "arbitrary command execution requires an explicit role='lab' entry in pool.json "
+            "(unlisted devices default to 'personal')"
+        )
+    if entry.role != "lab":
+        raise AdbError(
+            f"arbitrary command execution refused for {entry.alias!r} (role={entry.role!r}): "
+            "personal devices accept only policy-checked operations"
+        )
+    return entry
+
+
 def resolve_pool_lock_key(
     query: str,
     *,
     pool_config: str | Path | None = None,
     fastboot_bin: str = "fastboot",
 ) -> str | None:
-    """Resolve `query` to a safe lock key across configured `pool.json` and `fastboot` entries."""
+    """Resolve `query` unambiguously to a safe lock key across configured `pool.json` and `fastboot` entries."""
     cfg = load_pool_config(pool_config)
     q = _norm_alias(query)
     if not q:
         return None
-    for entry in cfg.devices:
-        candidates = (entry.alias, entry.codename, entry.product, entry.model, device_tag(entry.model))
-        if any(c and _norm_alias(c) == q for c in candidates):
-            return device_tag(entry.codename or entry.alias)
-    for fb in list_fastboot_devices(fastboot_bin=fastboot_bin, pool_entries=cfg.devices, host=cfg.host):
-        if match_device([fb], query):
-            return fb.lock_key
+    entry = resolve_pool_entry(query=query, pool_config=cfg)
+    if entry is not None:
+        return device_tag(entry.codename or entry.alias)
+    fb_hits = [
+        fb
+        for fb in list_fastboot_devices(fastboot_bin=fastboot_bin, pool_entries=cfg.devices, host=cfg.host)
+        if match_device([fb], query)
+    ]
+    if len(fb_hits) > 1:
+        raise AdbError(f"ambiguous device selector {query!r} matches {len(fb_hits)} fastboot devices")
+    if fb_hits:
+        return fb_hits[0].lock_key
     return None
 
 
