@@ -27,10 +27,12 @@ from phonelab.telemetry import (
     extract_driver_log_lines,
     filter_surface_candidates,
     parse_foreground_package,
+    parse_package_uid,
     parse_ps_processes,
     parse_ps_threads,
     parse_screen_state,
     parse_surfaceflinger_frames,
+    parse_surfaceflinger_list,
     run_telemetry,
 )
 
@@ -170,6 +172,7 @@ class ScriptedAdb:
         thermal_out: str = THERMAL_SAMPLE,
         logcat_out: str = "12-20 18:00:00.000  1000  1010 W Vulkan: queue wait slow\n12-20 18:00:00.100  1000  1010 I App: frame tick\n",
         crash_out: str = "--------- beginning of crash\n",
+        dumpsys_package_out: str = "",
         screenshot_bytes: bytes | None = FAKE_PNG,
         fail_all: bool = False,
         threads_unreadable: bool = False,
@@ -188,6 +191,7 @@ class ScriptedAdb:
         self.thermal_out = thermal_out
         self.logcat_out = logcat_out
         self.crash_out = crash_out
+        self.dumpsys_package_out = dumpsys_package_out
         self.screenshot_bytes = screenshot_bytes
         self.fail_all = fail_all
         self.threads_unreadable = threads_unreadable
@@ -218,6 +222,8 @@ class ScriptedAdb:
             return self.window_out
         if args[:2] == ("dumpsys", "power"):
             return self.power_out
+        if args[:2] == ("dumpsys", "package"):
+            return self.dumpsys_package_out
         if args[:3] == ("dumpsys", "SurfaceFlinger", "--list"):
             return "\n".join(self.layers) + ("\n" if self.layers else "")
         if args[:3] == ("dumpsys", "SurfaceFlinger", "--latency"):
@@ -426,6 +432,74 @@ class DiscoveryAndParsingTests(unittest.TestCase):
         self.assertEqual(r_steady["measurement_epoch"], 2)
         self.assertFalse(r_steady["epoch_changed"])
 
+    def test_three_layer_surfaceview_prefers_advancing_blast_and_unwraps_requested_layer_state(self):
+        raw_list = "\n".join(
+            [
+                "RequestedLayerState{a1b2c3d SurfaceView[com.example.demo/com.example.demo.MainActivity](BLAST)#19688 parentId=19687}",
+                "RequestedLayerState{a1b2c3d SurfaceView[com.example.demo/com.example.demo.MainActivity]#19687 parentId=19686 relativeParentId=19610 z=-2}",
+                "RequestedLayerState{Background for a1b2c3d SurfaceView[com.example.demo/com.example.demo.MainActivity]#19689 parentId=19687 relativeParentId=19610 z=-2147483648}",
+                "Background#42 SurfaceView[com.example.demo/com.example.demo.MainActivity](BLAST)#42",
+                f"RequestedLayerState{{{LAYER_OTHER} parentId=10}}",
+            ]
+        )
+        blast_name = "a1b2c3d SurfaceView[com.example.demo/com.example.demo.MainActivity](BLAST)#19688"
+        wrapper_name = "a1b2c3d SurfaceView[com.example.demo/com.example.demo.MainActivity]#19687"
+        parsed_list = parse_surfaceflinger_list(raw_list)
+        self.assertIn(blast_name, parsed_list)
+        self.assertIn(wrapper_name, parsed_list)
+
+        cands = filter_surface_candidates(parsed_list, "com.example.demo")
+        self.assertEqual(cands, [blast_name, wrapper_name])
+
+        # Also works when raw RequestedLayerState lines are passed directly to filter_surface_candidates.
+        self.assertEqual(filter_surface_candidates(raw_list.splitlines(), "com.example.demo"), [blast_name, wrapper_name])
+
+        # Even if both (BLAST) and wrapper SurfaceView advance, prefer the active (BLAST) layer.
+        adb_3layer = ScriptedAdb(
+            layers=raw_list.splitlines(),
+            latency_by_layer={
+                blast_name: [
+                    _make_latency_text(16_666_666, [1_000_000_000]),
+                    _make_latency_text(16_666_666, [1_016_666_666]),
+                ],
+                wrapper_name: [
+                    _make_latency_text(16_666_666, [1_000_000_000]),
+                    _make_latency_text(16_666_666, [1_016_666_666]),
+                ],
+            },
+        )
+        disc = SurfaceLayerDiscoverer()
+        r1 = disc.resolve(adb_3layer, package="com.example.demo")
+        self.assertEqual(r1["layer_status"], "ambiguous")
+        self.assertEqual(r1["candidates"], [blast_name, wrapper_name])
+
+        r2 = disc.resolve(adb_3layer, package="com.example.demo")
+        self.assertEqual(r2["layer_status"], "active")
+        self.assertEqual(r2["layer"], blast_name)
+        self.assertEqual(r2["measurement_epoch"], 1)
+
+        # Two genuinely distinct (BLAST) layers both advancing MUST remain ambiguous.
+        adb_two_blast = ScriptedAdb(
+            layers=[LAYER_A, LAYER_B, LAYER_CONTAINER, LAYER_BG],
+            latency_by_layer={
+                LAYER_A: [
+                    _make_latency_text(16_666_666, [1_000_000_000]),
+                    _make_latency_text(16_666_666, [1_016_666_666]),
+                ],
+                LAYER_B: [
+                    _make_latency_text(16_666_666, [2_000_000_000]),
+                    _make_latency_text(16_666_666, [2_016_666_666]),
+                ],
+                LAYER_CONTAINER: [
+                    _make_latency_text(16_666_666, [1_000_000_000]),
+                    _make_latency_text(16_666_666, [1_016_666_666]),
+                ],
+            },
+        )
+        disc_two = SurfaceLayerDiscoverer()
+        self.assertEqual(disc_two.resolve(adb_two_blast, package="com.example.demo")["layer_status"], "ambiguous")
+        self.assertEqual(disc_two.resolve(adb_two_blast, package="com.example.demo")["layer_status"], "ambiguous")
+
 
 class PresentRingAndScalingTests(unittest.TestCase):
     def test_deduplication_sentinel_rejection_and_ring_truncation(self):
@@ -623,6 +697,137 @@ class ProcessThreadAndWatchdogTests(unittest.TestCase):
             thread_cpu_delta={"status": "unavailable"},
         )
         self.assertEqual(h5, "indeterminate")
+
+    def test_same_uid_guest_child_threads_attributed_and_classified_hot(self):
+        ps_uid_table = """PID PPID UID USER RSS NAME ARGS
+1 0 0 root 4096 init /system/bin/init
+500 1 1000 system 16000 system_server system_server
+12929 1 10406 u0_a406 250000 com.example.launcher com.example.launcher
+12970 12929 10406 u0_a406 12000 logcat logcat
+16423 12929 10406 u0_a406 48000 start.exe start.exe
+17325 1 10406 u0_a406 812000 guest_game.exe guest_game.exe
+18000 1 10407 u0_a407 90000 other_app.exe other_app.exe
+"""
+        proc = parse_ps_processes(ps_uid_table, "com.example.launcher")
+        self.assertEqual(proc["status"], "available")
+        self.assertEqual(proc["app_uid"], 10406)
+        self.assertEqual(proc["wrapper_pids"], [12929])
+        self.assertEqual(proc["child_pids"], [12970, 16423, 17325])
+        self.assertEqual(proc["pids"], [12929, 12970, 16423, 17325])
+        self.assertNotIn(18000, proc["pids"])
+        self.assertNotIn(500, proc["pids"])
+        self.assertNotIn(1, proc["pids"])
+        roles_by_pid = {p["pid"]: p["role"] for p in proc["processes"]}
+        self.assertEqual(roles_by_pid[12929], "wrapper")
+        self.assertEqual(roles_by_pid[17325], "child")
+
+        # Fallback UID resolution via dumpsys package + symbolic USER column matches re-parented guest.
+        ps_user_only = """PID USER NAME
+1 0 init
+17325 u0_a406 guest_game.exe
+18000 u0_a407 other_app.exe
+"""
+        pkg_dump = "Package [com.example.launcher] (abc123):\n    userId=10406\n    appId=10406\n"
+        self.assertEqual(parse_package_uid(pkg_dump), 10406)
+        proc_fb = parse_ps_processes(ps_user_only, "com.example.launcher", target_uid=parse_package_uid(pkg_dump))
+        self.assertEqual(proc_fb["pids"], [17325])
+        self.assertEqual(proc_fb["child_pids"], [17325])
+        self.assertEqual(proc_fb["wrapper_pids"], [])
+
+        # Wrapper threads idle, re-parented same-UID child guest thread spinning -> hot_threads (NOT all_threads_idle).
+        threads_1 = """PID TID S TIME NAME
+12929 12929 S 00:00:10 main
+12929 12986 S 00:00:06 RenderThread
+16423 16423 S 00:00:00 start.exe
+17325 17325 S 00:00:01 guest_game.exe
+17325 17574 R 00:00:40 WorkerHot
+"""
+        threads_2 = """PID TID S TIME NAME
+12929 12929 S 00:00:10 main
+12929 12986 S 00:00:06 RenderThread
+16423 16423 S 00:00:00 start.exe
+17325 17325 S 00:00:01 guest_game.exe
+17325 17574 R 00:00:41 WorkerHot
+"""
+        adb = ScriptedAdb(
+            layers=[LAYER_A],
+            latency_by_layer={LAYER_A: _make_latency_text(16_666_666, [1_000_000_000])},
+            ps_out=ps_uid_table,
+            ps_threads_seq=[threads_1, threads_2],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = capture_incident_bundle(
+                adb,
+                out_dir=Path(tmp),
+                episode_id="ep-0001-20261221T020834Z",
+                stage="initial",
+                threshold_s=15.0,
+                no_present_s=15.0,
+                measurement_epoch=1,
+                package="com.example.launcher",
+                surface_layer=LAYER_A,
+                layer_status="active",
+                layer_candidates=[LAYER_A],
+                manual_override=False,
+                preceding_timeline=[],
+                no_screenshot=True,
+                thread_delta_window_s=1.0,
+                sleep_fn=lambda _: None,
+            )
+            bundle = res["bundle"]
+            self.assertEqual(bundle["heuristic_hint"], "hot_threads")
+            self.assertTrue(any("child thread" in line and "guest_game.exe" in line for line in bundle["heuristic_basis"]))
+            pm = bundle["process_memory"]
+            self.assertEqual(pm["app_uid"], 10406)
+            self.assertEqual(pm["wrapper_pids"], [12929])
+            self.assertEqual(pm["child_pids"], [12970, 16423, 17325])
+
+            tcd = bundle["thread_cpu_delta"]
+            self.assertEqual(tcd["status"], "available")
+            self.assertEqual(tcd["wrapper_threads"]["thread_count"], 2)
+            self.assertEqual(tcd["wrapper_threads"]["total_delta_ticks"], 0)
+            self.assertEqual(tcd["wrapper_threads"]["hot_threads"], [])
+            self.assertEqual(tcd["child_threads"]["thread_count"], 3)
+            self.assertEqual(tcd["child_threads"]["total_delta_ticks"], 100)
+            self.assertEqual(len(tcd["child_threads"]["hot_threads"]), 1)
+            hot_t = tcd["child_threads"]["hot_threads"][0]
+            self.assertEqual(hot_t["pid"], 17325)
+            self.assertEqual(hot_t["tid"], 17574)
+            self.assertEqual(hot_t["process_role"], "child")
+            self.assertEqual(hot_t["process_name"], "guest_game.exe")
+
+            # Verify dumpsys package fallback path is used when wrapper is absent from ps.
+            adb_fb = ScriptedAdb(
+                layers=[LAYER_A],
+                latency_by_layer={LAYER_A: _make_latency_text(16_666_666, [1_000_000_000])},
+                ps_out=ps_user_only,
+                ps_threads_seq=[
+                    "PID TID S TIME NAME\n17325 17574 R 00:00:10 WorkerHot\n",
+                    "PID TID S TIME NAME\n17325 17574 R 00:00:11 WorkerHot\n",
+                ],
+                dumpsys_package_out=pkg_dump,
+            )
+            res_fb = capture_incident_bundle(
+                adb_fb,
+                out_dir=Path(tmp),
+                episode_id="ep-0002-20261221T020834Z",
+                stage="initial",
+                threshold_s=15.0,
+                no_present_s=15.0,
+                measurement_epoch=1,
+                package="com.example.launcher",
+                surface_layer=LAYER_A,
+                layer_status="active",
+                layer_candidates=[LAYER_A],
+                manual_override=False,
+                preceding_timeline=[],
+                no_screenshot=True,
+                thread_delta_window_s=1.0,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(res_fb["bundle"]["heuristic_hint"], "hot_threads")
+            self.assertEqual(res_fb["bundle"]["process_memory"]["pids"], [17325])
+            self.assertEqual(res_fb["bundle"]["process_memory"]["app_uid"], 10406)
 
 
 class IncidentBundleAndRedactionTests(unittest.TestCase):

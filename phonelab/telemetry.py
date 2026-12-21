@@ -70,11 +70,17 @@ _WINDOW_FOCUS_RE = re.compile(
 )
 _IGNORED_LAYER_PREFIXES = (
     "Background for ",
+    "Background#",
     "Bounds for ",
     "Letterbox ",
     "Splash Screen ",
     "SnapshotStartingWindow ",
 )
+_REQUESTED_LAYER_STATE_RE = re.compile(
+    r"^RequestedLayerState\{(?P<name>.+?)(?:\s+(?:parentId|relativeParentId|z|layerStack|flags|mirror|displayId|uid|pid)=[^}]*)?\}$"
+)
+_ANDROID_USER_RE = re.compile(r"^u(\d+)_a(\d+)$")
+_DUMPSYS_PKG_UID_RE = re.compile(r"\b(?:userId|appId)\s*=\s*(\d+)\b")
 _DRIVER_LOG_RE = re.compile(
     r"(?:\b(?:vulkan|vk_error|adreno|kgsl|mali|powervr|pvr_k|rgx|surfaceflinger|"
     r"bufferqueue|hwui|renderthread|graphicsstats|gralloc|hwcomposer|fence|gpu)\b)",
@@ -183,15 +189,48 @@ def parse_screen_state(text: str) -> str:
     return "unknown"
 
 
+def _normalize_layer_name(raw: str) -> str:
+    """Strip optional `RequestedLayerState{...}` metadata wrapper from a SurfaceFlinger layer line."""
+    name = raw.strip()
+    match = _REQUESTED_LAYER_STATE_RE.match(name)
+    if match:
+        return match.group("name").strip()
+    return name
+
+
+def _is_blast_layer(name: str) -> bool:
+    return "blast" in name.lower()
+
+
+def _select_advancing_candidate(advancing: Sequence[tuple[str, str]]) -> tuple[str, str] | None:
+    """Select the unique advancing layer, preferring `(BLAST)` layers over non-BLAST wrappers.
+
+    Returns `None` when no layer advanced or when two distinct `(BLAST)` layers both advance.
+    """
+    if len(advancing) == 1:
+        return advancing[0]
+    if len(advancing) > 1:
+        blast_adv = [item for item in advancing if _is_blast_layer(item[0])]
+        if len(blast_adv) == 1:
+            return blast_adv[0]
+    return None
+
+
 def parse_surfaceflinger_list(text: str) -> list[str]:
-    """Parse `dumpsys SurfaceFlinger --list` into non-empty layer names."""
-    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+    """Parse `dumpsys SurfaceFlinger --list` into non-empty normalized layer names."""
+    out: list[str] = []
+    for ln in text.splitlines():
+        name = _normalize_layer_name(ln)
+        if name:
+            out.append(name)
+    return out
 
 
 def filter_surface_candidates(layers: Sequence[str], package: str | None) -> list[str]:
     """Filter SurfaceFlinger layers to `SurfaceView` / `BLAST` candidates belonging to `package`.
 
-    BLAST buffer layers are ordered ahead of non-BLAST container layers while preserving
+    Backdrop/helper layers (`Background for ...`, `Background#...`, `Bounds for ...`, etc.) are
+    excluded. BLAST buffer layers are ordered ahead of non-BLAST container layers while preserving
     relative order within each group.
     """
     if not package:
@@ -201,7 +240,7 @@ def filter_surface_candidates(layers: Sequence[str], package: str | None) -> lis
     other: list[str] = []
     seen: set[str] = set()
     for raw in layers:
-        name = raw.strip()
+        name = _normalize_layer_name(raw)
         if not name or name in seen:
             continue
         if any(name.startswith(pref) for pref in _IGNORED_LAYER_PREFIXES):
@@ -325,49 +364,102 @@ def _parse_ps_time_to_ticks(val: str) -> int | None:
     return int(round(total_s * 100.0))
 
 
-def parse_ps_processes(text: str, package: str | None) -> dict[str, Any]:
-    """Parse `ps -A -o PID,PPID,RSS,NAME,ARGS` (or similar) for `package` + child processes."""
+def _normalize_app_uid(val: str | int | None) -> int | None:
+    """Normalize a numeric UID or Android `u<user>_a<app>` name to a numeric app UID.
+
+    Returns `None` for root/system/shell and other non-app UIDs (`uid % 100000 < 10000`)
+    so UID-based expansion never pulls in unrelated OS daemons.
+    """
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 and (val % 100000) >= 10000 else None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        uid = int(s)
+        return uid if (uid % 100000) >= 10000 else None
+    match = _ANDROID_USER_RE.match(s)
+    if match:
+        user_id = int(match.group(1))
+        app_offset = int(match.group(2))
+        return user_id * 100000 + 10000 + app_offset
+    return None
+
+
+def parse_package_uid(dumpsys_package_text: str) -> int | None:
+    """Extract the numeric Android app UID from `dumpsys package <pkg>` output."""
+    if not dumpsys_package_text:
+        return None
+    for match in _DUMPSYS_PKG_UID_RE.finditer(dumpsys_package_text):
+        uid = _normalize_app_uid(match.group(1))
+        if uid is not None:
+            return uid
+    return None
+
+
+def _ps_has_uid_columns(text: str) -> bool:
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        header = {tok.upper() for tok in s.split()}
+        return "UID" in header or "USER" in header
+    return False
+
+
+def parse_ps_processes(
+    text: str,
+    package: str | None,
+    *,
+    target_uid: int | str | None = None,
+) -> dict[str, Any]:
+    """Parse `ps -A -o PID,PPID,UID,USER,RSS,NAME,ARGS` (or similar) for `package` and related processes.
+
+    Matches wrapper processes by package name, PPID descendants, and (when an app UID is known
+    from `target_uid` or a matching wrapper row's `UID`/`USER`) all processes sharing that app UID
+    so re-parented Wine/Box64 guest processes (e.g. `*.exe`) are captured and attributed separately.
+    """
+    unavailable = {
+        "status": "unavailable",
+        "pids": None,
+        "wrapper_pids": None,
+        "child_pids": None,
+        "app_uid": None,
+        "process_count": None,
+        "rss_kb": None,
+        "processes": None,
+    }
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) < 2:
-        return {
-            "status": "unavailable",
-            "pids": None,
-            "process_count": None,
-            "rss_kb": None,
-            "processes": None,
-        }
+        return dict(unavailable)
 
     header = [tok.upper() for tok in lines[0].split()]
     try:
         idx_pid = header.index("PID")
     except ValueError:
-        return {
-            "status": "unavailable",
-            "pids": None,
-            "process_count": None,
-            "rss_kb": None,
-            "processes": None,
-        }
+        return dict(unavailable)
     idx_ppid = header.index("PPID") if "PPID" in header else None
+    idx_uid = header.index("UID") if "UID" in header else None
+    idx_user = header.index("USER") if "USER" in header else None
     idx_rss = header.index("RSS") if "RSS" in header else None
     idx_name = next((header.index(k) for k in ("NAME", "COMM", "CMD", "COMMAND") if k in header), None)
     idx_args = next((header.index(k) for k in ("ARGS", "CMDLINE") if k in header), None)
 
     if not package:
-        return {
-            "status": "unavailable",
-            "pids": None,
-            "process_count": None,
-            "rss_kb": None,
-            "processes": None,
-        }
+        return dict(unavailable)
 
     all_procs: dict[int, dict[str, Any]] = {}
     children_by_ppid: dict[int, list[int]] = {}
-    root_pids: list[int] = []
+    wrapper_pids: list[int] = []
+    pids_by_uid: dict[int, list[int]] = {}
+    resolved_uid = _normalize_app_uid(target_uid)
 
     max_fixed = max(
-        i for i in (idx_pid, idx_ppid, idx_rss, idx_name, idx_args) if i is not None
+        i for i in (idx_pid, idx_ppid, idx_uid, idx_user, idx_rss, idx_name, idx_args) if i is not None
     )
 
     for ln in lines[1:]:
@@ -378,14 +470,21 @@ def parse_ps_processes(text: str, package: str | None) -> dict[str, Any]:
         if pid is None or pid <= 0:
             continue
         ppid = _parse_int(parts[idx_ppid]) if (idx_ppid is not None and idx_ppid < len(parts)) else None
+        raw_uid = parts[idx_uid] if (idx_uid is not None and idx_uid < len(parts)) else None
+        raw_user = parts[idx_user] if (idx_user is not None and idx_user < len(parts)) else None
+        row_uid = _normalize_app_uid(raw_uid)
+        if row_uid is None:
+            row_uid = _normalize_app_uid(raw_user)
         rss = _parse_int(parts[idx_rss]) if (idx_rss is not None and idx_rss < len(parts)) else None
         name = parts[idx_name] if (idx_name is not None and idx_name < len(parts)) else ""
         args_str = parts[idx_args] if (idx_args is not None and idx_args < len(parts)) else name
 
         # When ARGS is not present and NAME is last, args_str captures any trailing tokens.
-        proc_entry = {
+        proc_entry: dict[str, Any] = {
             "pid": pid,
             "ppid": ppid,
+            "uid": row_uid,
+            "user": raw_user,
             "rss_kb": rss,
             "name": name,
             "args": args_str,
@@ -393,6 +492,8 @@ def parse_ps_processes(text: str, package: str | None) -> dict[str, Any]:
         all_procs[pid] = proc_entry
         if ppid is not None and ppid > 0:
             children_by_ppid.setdefault(ppid, []).append(pid)
+        if row_uid is not None:
+            pids_by_uid.setdefault(row_uid, []).append(pid)
 
         first_arg = args_str.split()[0] if args_str.strip() else ""
         matched = (
@@ -402,11 +503,14 @@ def parse_ps_processes(text: str, package: str | None) -> dict[str, Any]:
             or first_arg.startswith(package + ":")
         )
         if matched:
-            root_pids.append(pid)
+            wrapper_pids.append(pid)
+            if resolved_uid is None and row_uid is not None:
+                resolved_uid = row_uid
 
+    wrapper_pid_set = set(wrapper_pids)
     matched_pids: list[int] = []
     seen_pids: set[int] = set()
-    queue = deque(root_pids)
+    queue = deque(wrapper_pids)
     while queue:
         pid = queue.popleft()
         if pid in seen_pids:
@@ -417,14 +521,29 @@ def parse_ps_processes(text: str, package: str | None) -> dict[str, Any]:
             if child_pid not in seen_pids:
                 queue.append(child_pid)
 
+    if resolved_uid is not None:
+        for uid_pid in pids_by_uid.get(resolved_uid, ()):
+            if uid_pid not in seen_pids:
+                seen_pids.add(uid_pid)
+                matched_pids.append(uid_pid)
+
     matched_pids.sort()
-    matched_procs = [all_procs[p] for p in matched_pids]
+    wrapper_pids_sorted = sorted(wrapper_pid_set)
+    child_pids_sorted = [p for p in matched_pids if p not in wrapper_pid_set]
+    matched_procs: list[dict[str, Any]] = []
+    for p in matched_pids:
+        entry = dict(all_procs[p])
+        entry["role"] = "wrapper" if p in wrapper_pid_set else "child"
+        matched_procs.append(entry)
     rss_vals = [p["rss_kb"] for p in matched_procs if isinstance(p.get("rss_kb"), int)]
     rss_kb = sum(rss_vals) if rss_vals else None
 
     return {
         "status": "available",
         "pids": matched_pids,
+        "wrapper_pids": wrapper_pids_sorted,
+        "child_pids": child_pids_sorted,
+        "app_uid": resolved_uid,
         "process_count": len(matched_pids),
         "rss_kb": rss_kb,
         "processes": matched_procs,
@@ -527,6 +646,55 @@ def compute_thread_deltas(
     return out
 
 
+def _annotate_thread_roles(
+    threads: Sequence[dict[str, Any]],
+    *,
+    wrapper_pids: Sequence[int] | None,
+    processes: Sequence[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Attach `process_role` (`wrapper`|`child`) and `process_name` to each thread entry."""
+    wrapper_set = {int(p) for p in (wrapper_pids or ())}
+    proc_name_by_pid = {
+        int(p["pid"]): str(p["name"])
+        for p in (processes or ())
+        if isinstance(p, dict) and p.get("pid") is not None and p.get("name")
+    }
+    annotated: list[dict[str, Any]] = []
+    for item in threads:
+        entry = dict(item)
+        pid = int(entry["pid"])
+        entry["process_role"] = "wrapper" if pid in wrapper_set else "child"
+        if pid in proc_name_by_pid:
+            entry["process_name"] = proc_name_by_pid[pid]
+        annotated.append(entry)
+    return annotated
+
+
+def _summarize_thread_groups(
+    threads: Sequence[dict[str, Any]],
+    *,
+    window_s: float,
+) -> dict[str, dict[str, Any]]:
+    """Summarize wrapper vs child/guest thread counts, CPU deltas, and hot threads."""
+    eff_win = max(0.1, float(window_s or 1.0))
+    groups: dict[str, dict[str, Any]] = {}
+    for role in ("wrapper", "child"):
+        role_threads = [t for t in threads if t.get("process_role") == role]
+        deltas = [t["cpu_delta_ticks"] for t in role_threads if isinstance(t.get("cpu_delta_ticks"), int)]
+        hot = [
+            t for t in role_threads
+            if isinstance(t.get("cpu_delta_ticks"), int) and (t["cpu_delta_ticks"] / eff_win) >= 25.0
+        ]
+        groups[role] = {
+            "thread_count": len(role_threads),
+            "total_delta_ticks": sum(deltas) if deltas else None,
+            "max_delta_ticks": max(deltas) if deltas else None,
+            "hot_threads": hot[:8],
+            "threads": role_threads,
+        }
+    return groups
+
+
 def extract_driver_log_lines(logcat_text: str, *, max_lines: int = 50) -> list[str]:
     """Filter recent GPU/graphics driver-related lines from logcat text."""
     if not logcat_text:
@@ -570,10 +738,45 @@ def classify_heuristic_hint(
             max_rate = max(deltas) / window_s
             total_rate = sum(deltas) / window_s
             if max_rate >= 25.0:
-                basis.append(f"at least one thread consumed {max(deltas)} ticks over {window_s:.2f}s")
+                hottest = max(
+                    (t for t in threads if isinstance(t, dict) and isinstance(t.get("cpu_delta_ticks"), int)),
+                    key=lambda t: int(t["cpu_delta_ticks"]),
+                )
+                role = hottest.get("process_role")
+                proc_name = hottest.get("process_name")
+                if role in ("wrapper", "child"):
+                    label = f"{role} thread"
+                    if proc_name:
+                        label = f"{label} in {proc_name}"
+                    basis.append(
+                        f"at least one {label} ({hottest.get('name') or 'unknown'}) consumed "
+                        f"{max(deltas)} ticks over {window_s:.2f}s"
+                    )
+                else:
+                    basis.append(f"at least one thread consumed {max(deltas)} ticks over {window_s:.2f}s")
                 return "hot_threads", basis
             if total_rate <= 2.0:
-                basis.append(f"all {len(deltas)} observed threads had near-zero CPU delta ({sum(deltas)} ticks)")
+                wrapper_n = sum(
+                    1
+                    for t in threads
+                    if isinstance(t, dict)
+                    and isinstance(t.get("cpu_delta_ticks"), int)
+                    and t.get("process_role") == "wrapper"
+                )
+                child_n = sum(
+                    1
+                    for t in threads
+                    if isinstance(t, dict)
+                    and isinstance(t.get("cpu_delta_ticks"), int)
+                    and t.get("process_role") == "child"
+                )
+                if wrapper_n or child_n:
+                    basis.append(
+                        f"all {len(deltas)} observed threads (wrapper={wrapper_n}, child={child_n}) "
+                        f"had near-zero CPU delta ({sum(deltas)} ticks)"
+                    )
+                else:
+                    basis.append(f"all {len(deltas)} observed threads had near-zero CPU delta ({sum(deltas)} ticks)")
                 return "all_threads_idle", basis
             basis.append(
                 f"moderate thread CPU activity observed (max={max(deltas)} ticks, total={sum(deltas)} ticks)"
@@ -853,8 +1056,9 @@ class SurfaceLayerDiscoverer:
                     self.candidate_last_ts[cand] = c_max
                     if c_prev is not None and c_max > c_prev:
                         advancing_others.append((cand, c_raw))
-                if len(advancing_others) == 1:
-                    new_layer, new_raw = advancing_others[0]
+                selected_other = _select_advancing_candidate(advancing_others)
+                if selected_other is not None:
+                    new_layer, new_raw = selected_other
                     epoch_changed = self._bind_layer(new_layer) or epoch_changed
                     return {
                         "layer": new_layer,
@@ -960,8 +1164,9 @@ class SurfaceLayerDiscoverer:
                 "adb_ok": False,
             }
 
-        if len(advancing) == 1:
-            chosen, chosen_raw = advancing[0]
+        selected = _select_advancing_candidate(advancing)
+        if selected is not None:
+            chosen, chosen_raw = selected
             epoch_changed = self._bind_layer(chosen) or epoch_changed
             return {
                 "layer": chosen,
@@ -1114,57 +1319,59 @@ def _collect_process_and_threads(
     prev_threads: Sequence[dict[str, Any]] | None = None,
     timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Collect target package + child process RSS and optional `ps -T` per-thread CPU ticks."""
+    """Collect target package + same-UID/child process RSS and optional `ps -T` per-thread CPU ticks."""
+    unavailable = {
+        "status": "unavailable",
+        "pids": None,
+        "wrapper_pids": None,
+        "child_pids": None,
+        "app_uid": None,
+        "process_count": None,
+        "rss_kb": None,
+        "threads_status": "unavailable",
+        "thread_count": None,
+        "wrapper_thread_count": None,
+        "child_thread_count": None,
+        "threads": None,
+        "_processes": None,
+    }
     if not package:
-        return (
-            {
-                "status": "unavailable",
-                "pids": None,
-                "process_count": None,
-                "rss_kb": None,
-                "threads_status": "unavailable",
-                "thread_count": None,
-                "threads": None,
-            },
-            [],
-        )
+        return dict(unavailable), []
 
-    ps_ok, ps_out, _ = _run_shell(adb, "ps", "-A", "-o", "PID,PPID,RSS,NAME,ARGS", timeout=timeout_s)
-    if not ps_ok or not ps_out.strip():
-        ps_ok, ps_out, _ = _run_shell(adb, "ps", "-A", "-o", "PID,PPID,RSS,NAME", timeout=timeout_s)
-    if not ps_ok or not ps_out.strip():
-        return (
-            {
-                "status": "unavailable",
-                "pids": None,
-                "process_count": None,
-                "rss_kb": None,
-                "threads_status": "unavailable",
-                "thread_count": None,
-                "threads": None,
-            },
-            [],
-        )
+    proc_info: dict[str, Any] | None = None
+    ps_out = ""
+    for cols in (
+        "PID,PPID,UID,USER,RSS,NAME,ARGS",
+        "PID,UID,USER,NAME",
+        "PID,PPID,RSS,NAME,ARGS",
+        "PID,PPID,RSS,NAME",
+    ):
+        ps_ok, cand_out, _ = _run_shell(adb, "ps", "-A", "-o", cols, timeout=timeout_s)
+        if ps_ok and cand_out.strip():
+            cand_info = parse_ps_processes(cand_out, package)
+            if cand_info["status"] == "available":
+                ps_out = cand_out
+                proc_info = cand_info
+                break
+    if proc_info is None:
+        return dict(unavailable), []
 
-    proc_info = parse_ps_processes(ps_out, package)
-    if proc_info["status"] != "available":
-        return (
-            {
-                "status": "unavailable",
-                "pids": None,
-                "process_count": None,
-                "rss_kb": None,
-                "threads_status": "unavailable",
-                "thread_count": None,
-                "threads": None,
-            },
-            [],
-        )
+    if proc_info.get("app_uid") is None and _ps_has_uid_columns(ps_out):
+        pkg_ok, pkg_out, _ = _run_shell(adb, "dumpsys", "package", package, timeout=timeout_s)
+        if pkg_ok and pkg_out.strip():
+            pkg_uid = parse_package_uid(pkg_out)
+            if pkg_uid is not None:
+                proc_info = parse_ps_processes(ps_out, package, target_uid=pkg_uid)
 
     pids: list[int] = proc_info["pids"] or []
+    wrapper_pids: list[int] = proc_info["wrapper_pids"] or []
+    child_pids: list[int] = proc_info["child_pids"] or []
+    processes: list[dict[str, Any]] = proc_info["processes"] or []
     threads_raw: list[dict[str, Any]] = []
     threads_status = "unavailable"
     thread_count: int | None = None
+    wrapper_thread_count: int | None = None
+    child_thread_count: int | None = None
     threads_out: list[dict[str, Any]] | None = None
 
     if pids:
@@ -1177,18 +1384,30 @@ def _collect_process_and_threads(
             if threads_raw:
                 threads_status = "available"
                 thread_count = len(threads_raw)
-                with_deltas = compute_thread_deltas(prev_threads or (), threads_raw)
+                with_deltas = _annotate_thread_roles(
+                    compute_thread_deltas(prev_threads or (), threads_raw),
+                    wrapper_pids=wrapper_pids,
+                    processes=processes,
+                )
+                wrapper_thread_count = sum(1 for t in with_deltas if t.get("process_role") == "wrapper")
+                child_thread_count = sum(1 for t in with_deltas if t.get("process_role") == "child")
                 threads_out = with_deltas[:_MAX_TIMELINE_THREADS]
 
     return (
         {
             "status": "available",
             "pids": pids,
+            "wrapper_pids": wrapper_pids,
+            "child_pids": child_pids,
+            "app_uid": proc_info["app_uid"],
             "process_count": proc_info["process_count"],
             "rss_kb": proc_info["rss_kb"],
             "threads_status": threads_status,
             "thread_count": thread_count,
+            "wrapper_thread_count": wrapper_thread_count,
+            "child_thread_count": child_thread_count,
             "threads": threads_out,
+            "_processes": processes,
         },
         threads_raw,
     )
@@ -1330,6 +1549,7 @@ def capture_incident_bundle(
 
     # 2. Process + RSS + MemAvailable + 1s two-sample ps -T thread CPU deltas
     proc1, threads1 = _collect_process_and_threads(adb, package, timeout_s=cmd_timeout_s)
+    proc1_processes = proc1.pop("_processes", None)
     mem_info = _collect_memory(adb, timeout_s=cmd_timeout_s)
 
     pids = proc1.get("pids") if proc1.get("status") == "available" else None
@@ -1344,7 +1564,11 @@ def capture_incident_bundle(
             t2_ok, t2_out, t2_err = _run_shell(adb, "ps", "-T", "-p", pid_csv, timeout=cmd_timeout_s)
         threads2 = parse_ps_threads(t2_out, target_pids=set(pids)) if (t2_ok and t2_out.strip()) else []
         if threads2:
-            deltas = compute_thread_deltas(threads1, threads2)
+            deltas = _annotate_thread_roles(
+                compute_thread_deltas(threads1, threads2),
+                wrapper_pids=proc1.get("wrapper_pids"),
+                processes=proc1_processes,
+            )
             numeric_deltas = [d["cpu_delta_ticks"] for d in deltas if isinstance(d.get("cpu_delta_ticks"), int)]
             total_delta = sum(numeric_deltas) if numeric_deltas else None
             eff_win = max(0.1, window_s)
@@ -1352,12 +1576,15 @@ def capture_incident_bundle(
                 d for d in deltas
                 if isinstance(d.get("cpu_delta_ticks"), int) and (d["cpu_delta_ticks"] / eff_win) >= 25.0
             ]
+            grouped = _summarize_thread_groups(deltas, window_s=window_s)
             thread_cpu_delta = {
                 "status": "available",
                 "window_s": round(window_s, 3),
                 "thread_count": len(deltas),
                 "total_delta_ticks": total_delta,
                 "hot_threads": hot[:8],
+                "wrapper_threads": grouped["wrapper"],
+                "child_threads": grouped["child"],
                 "threads": deltas,
                 "error": None,
             }
@@ -1368,6 +1595,8 @@ def capture_incident_bundle(
                 "thread_count": None,
                 "total_delta_ticks": None,
                 "hot_threads": None,
+                "wrapper_threads": None,
+                "child_threads": None,
                 "threads": None,
                 "error": t2_err or "second ps -T sample returned no thread rows",
             }
@@ -1378,6 +1607,8 @@ def capture_incident_bundle(
             "thread_count": None,
             "total_delta_ticks": None,
             "hot_threads": None,
+            "wrapper_threads": None,
+            "child_threads": None,
             "threads": None,
             "error": "per-thread ps -T data unavailable",
         }
@@ -1385,6 +1616,9 @@ def capture_incident_bundle(
     process_memory = {
         "status": proc1["status"],
         "pids": proc1["pids"],
+        "wrapper_pids": proc1["wrapper_pids"],
+        "child_pids": proc1["child_pids"],
+        "app_uid": proc1["app_uid"],
         "process_count": proc1["process_count"],
         "rss_kb": proc1["rss_kb"],
         "memory_status": mem_info["status"],
@@ -1887,6 +2121,7 @@ def run_telemetry(
                 process_info, prev_threads = _collect_process_and_threads(
                     adb, eff_package, prev_threads=prev_threads, timeout_s=cmd_timeout_s
                 )
+                process_info.pop("_processes", None)
                 memory_info = _collect_memory(adb, timeout_s=cmd_timeout_s)
                 thermal_info = _collect_thermals(adb, timeout_s=cmd_timeout_s)
 
