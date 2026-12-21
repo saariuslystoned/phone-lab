@@ -1,57 +1,68 @@
-# AGENTS.md — phone-lab contract for agents
+# Agent Contract
 
-phone-lab is a public MIT repo. These rules apply to every agent and worker.
+`phone-lab` is a public MIT Android device-lab CLI and multi-display harness.
+Protect attached devices, owner privacy, and clean-room boundaries.
 
-## Device
+## Authority and scope
 
-- Test device: Bobby's registered Pixel 10 Pro Fold on USB ADB. Never print,
-  log, commit, or publish its serial; show the model name instead.
-- Second registered test device: Bobby's Pixel 10 Pro XL (adb model
-  `Pixel_10_Pro_XL`); agents may use it. The Cua runtime and fixtures are
-  deployed on it too (2026-09-27, same build as the Fold), so `cua demo`
-  and agent-only freezes work there.
-  With two phones attached every command needs `--model` or `--serial`.
-  Its serial is under the same rule: never printed, logged, or committed.
-- Other agents may have emulators and phones attached to the same machine.
-  phone-lab never selects an `emulator-*` serial implicitly, and when
-  several phones are attached it stops and asks for `--serial`, `--model`,
-  or `ANDROID_SERIAL`, naming models only.
-- Each instance writes under `runs/phone-lab-runs/<device-tag>/` (tag from
-  the model name, never the serial); use `--port 0` when 8791 may be taken.
-- Logical display 0 is whichever panel is active: the inner panel when the
-  phone is open (cover panel OFF as logical 3, observed all night
-  2026-09-26/27), the cover panel when it is closed (inner panel OFF as
-  logical 1, observed 2026-09-27). Re-run `python3 -m phonelab inventory`
-  after any posture change. SurfaceFlinger ids (for `screencap -d`) and
-  logical ids (for `input -d`, Cua `display_id`) are different namespaces;
-  join them on `uniqueId`.
-- Agents may drive any app on these test devices. Trails accept any
-  well-formed package name (including for `am force-stop`); tree text and
-  tap-by-ref cover the two Cua fixture packages (`ai.cua.fixture.notes`,
-  `ai.cua.android.demo`) plus packages named with `--app` or launched by
-  the trail. There is no code-level allow-list beyond that.
-- Never change security settings, bypass Play Protect, or dismiss a PIN
-  keyguard. A swipe-only keyguard may be dismissed with a swipe.
-- Cua integration build: worktree `~/Developer/worktrees/cua-bobby-jellyware`
-  (branch `bobby`); host CLI `libs/cua-driver/rust/target/debug/cua-driver`.
+- One bounded slice per branch and worktree; review before merge; **workers
+  never self-merge**.
+- Default NO to added CLI, flag, or config surface unless scoped;
+  [`phonelab/registry.py`](phonelab/registry.py) is the single command catalog
+  and `--describe` parity must stay at `0` drift.
+- Default device role is **`personal`** (fail-closed); destructive operations,
+  provisioning, fastboot, and arbitrary `lock run` child commands are
+  **`lab`-role only** ([provisioning](docs/provisioning.md)).
+- Commit author:
+  `Bobby Bones <159389674+saariuslystoned@users.noreply.github.com>`.
 
-## Privacy
+## Ownership and device coordination
 
-- `runs/`, `*-runs/`, and PNGs are git-ignored. Screens of the human's
-  display are personal; keep them local. Sanitized proof images (status bar
-  cropped) go to `saari-co/public-oss-proof-assets`.
-- Never cite or copy from private repos into this one.
+- Single authoritative execution host per physical device
+  ([`phonelab/lock.py`](phonelab/lock.py)): shared per-device kernel lock
+  (`fcntl.flock`), private `0o600` credentials, and monotonic generations across
+  CLI, legacy lock, and SSH callers. Do not bypass active leases with unscoped
+  raw `adb`.
+- Require an explicit selector (`--serial`, `--model`, or local pool alias) when
+  multiple devices are attached; never implicitly select `emulator-*`. Reject
+  ambiguous selectors, conflicting authorities, foreign ADB servers, and
+  network-filesystem lock roots.
+- Prefer `python3 -m phonelab lock run` for bounded-wait, heartbeat-renewed,
+  quiescence-verified runs; persistent leases (`lock acquire`/`renew`/`release`)
+  share the same authority. `lock status` reports contention and quarantine as
+  data.
+- Serialize UiAutomation access even within a lease
+  ([`phonelab/uiautomator.py`](phonelab/uiautomator.py)). Unresolved workloads
+  or expired heartbeats quarantine the device rather than assuming safety.
 
-## Design origin
+## Surfaces and required reading
 
-Ideas come from public write-ups of other tools.
+| Surface | Contract | Keep here |
+| --- | --- | --- |
+| CLI & Discovery | [`phonelab/registry.py`](phonelab/registry.py), [`phonelab/__main__.py`](phonelab/__main__.py) | `python3 -m phonelab --describe`; order-independent globals (`--serial`/`--model`/`--json`); structured diagnostics; `0` parity drift. |
+| Locking & Pool | [`phonelab/lock.py`](phonelab/lock.py), [`phonelab/devices.py`](phonelab/devices.py) | Single-host `flock` authority, `lock run`, auto short leases, `0o600` tokens, process-group quiescence, quarantine; keep pool config local (`~/.config/phonelab/pool.json`). |
+| Displays & UI | [`phonelab/displays.py`](phonelab/displays.py), [`docs/feature-map.md`](docs/feature-map.md) | Logical display `0` tracks the active panel; re-run `python3 -m phonelab inventory` after posture changes; join SurfaceFlinger (`screencap -d`) and logical (`input -d`) IDs on `uniqueId`. |
+| Provisioning | [`docs/provisioning.md`](docs/provisioning.md), [`phonelab/provisioning.py`](phonelab/provisioning.py) | `fastboot` and `provision-android` require explicit `--serial` and `role: "lab"`; single operation only; never bypass security settings, Play Protect, or PIN keyguards. |
+| Proof Media | [`docs/publishing-proof-images.md`](docs/publishing-proof-images.md) | `runs/` and PNGs are git-ignored; personal screens stay local; sanitized agent-only composites publish via `saari-co/public-oss-proof-assets` (owner-gated). |
+| Hygiene & CI | [`REPO_HYGIENE.md`](REPO_HYGIENE.md), [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`tools/check_cleanroom.py`](tools/check_cleanroom.py) | Run `python3 tools/check_cleanroom.py` and `python3 -m unittest discover -s tests` before push; root stays front-door files only. |
 
-## Work discipline
+## Proof, verification, and human gates
 
-- One bounded slice per branch and worktree; the cockpit reviews and
-  merges. Workers never self-merge.
-- Every non-trivial claim needs proof: test output, a manifest, or a
-  capture path. Long runs keep `STATE.md`, `events.jsonl`, `heartbeat`, and
-  `PROOF.md` under `runs/phone-lab-runs/<run>/`.
-- Keep the root to front-door files; see `REPO_HYGIENE.md`.
-- Commit author: Bobby Bones <159389674+saariuslystoned@users.noreply.github.com>.
+- Non-trivial claims need command output, test results, manifests, or capture
+  paths. Long runs keep `STATE.md`, `events.jsonl`, `heartbeat`, and `PROOF.md`
+  under `runs/phone-lab-runs/<device-tag>/` (model tag, never serial; use
+  `--port 0` when `8791` may be occupied).
+- **Human approval is required** for merges, publishing proof images,
+  destructive lab wipes (`--allow-lab-userdata-wipe`), personal-device
+  mutations, and security/account changes. Never change security settings,
+  bypass Play Protect, or dismiss a PIN keyguard (a swipe-only keyguard may be
+  swiped).
+
+## Public clean-room boundary (fail-closed)
+
+- Never print, log, commit, or publish real device serials, IMEIs, MACs,
+  non-test LAN `IP:port` endpoints, alias-to-serial maps, `/proc/<pid>/maps`
+  dumps, local user home paths, vendor binaries/blobs, proprietary game
+  packages/captures, or private repository references.
+- Design ideas come from public write-ups; never copy or cite private
+  repositories into this MIT repo.
