@@ -17,6 +17,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .adb import PNG_SIGNATURE
+from .driver_stats import (
+    CLOCK_DOMAIN,
+    DRIVER_STATS_TAG,
+    DriverStatsCorrelator,
+    build_package_metadata,
+    read_session_start_mono_ns,
+)
 from .vitals import (
     _INT64_SENTINEL,
     _SHELL_META_RE,
@@ -1690,6 +1697,12 @@ def run_telemetry(
     screenshot_timeout_s: float = DEFAULT_SCREENSHOT_TIMEOUT_S,
     thread_delta_window_s: float = DEFAULT_THREAD_DELTA_WINDOW_S,
     on_record: Callable[[dict[str, Any]], None] | None = None,
+    driver_stats_correlator: DriverStatsCorrelator | None = None,
+    driver_stats_lines_fn: Callable[[], Sequence[str]] | None = None,
+    package_metadata: dict[str, Any] | None = None,
+    session_start_mono_ns: int | None = None,
+    clock_uncertainty_ms: float | None = None,
+    enable_driver_stats: bool = False,
     time_fn: Callable[[], float] = time.monotonic,
     wall_time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1709,6 +1722,40 @@ def run_telemetry(
     dest_dir = Path(out_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     timeline_path = dest_dir / "timeline.jsonl"
+
+    correlator = driver_stats_correlator
+    eff_start_mono_ns = session_start_mono_ns
+    eff_clock_unc_ms = clock_uncertainty_ms
+    if (enable_driver_stats or correlator is not None) and eff_start_mono_ns is None:
+        clock_probe = read_session_start_mono_ns(adb, timeout_s=cmd_timeout_s, time_fn=time_fn)
+        eff_start_mono_ns = clock_probe["session_start_mono_ns"]
+        if eff_clock_unc_ms is None:
+            eff_clock_unc_ms = clock_probe["clock_uncertainty_ms"]
+    if correlator is None and enable_driver_stats:
+        correlator = DriverStatsCorrelator(
+            session_start_mono_ns=eff_start_mono_ns,
+            clock_uncertainty_ms=eff_clock_unc_ms,
+        )
+
+    if (
+        package_metadata is not None
+        or eff_start_mono_ns is not None
+        or eff_clock_unc_ms is not None
+        or correlator is not None
+    ):
+        header_payload = redact_obj(
+            {
+                "record_type": "header",
+                "schema": TIMELINE_SCHEMA,
+                "clock_domain": CLOCK_DOMAIN,
+                "session_start_mono_ns": eff_start_mono_ns,
+                "clock_uncertainty_ms": eff_clock_unc_ms,
+                "driver_stats_tag": DRIVER_STATS_TAG if correlator is not None else None,
+                "package_metadata": package_metadata,
+            },
+            adb,
+        )
+        _atomic_write_json(dest_dir / "header.json", header_payload)
 
     discoverer = SurfaceLayerDiscoverer(manual_layer=surface_layer)
     ring = PresentRingTracker()
@@ -1891,6 +1938,31 @@ def run_telemetry(
                     },
                     adb,
                 )
+                if correlator is not None:
+                    if driver_stats_lines_fn is not None:
+                        for ln in driver_stats_lines_fn():
+                            correlator.ingest_line(ln, host_mono_s=now_mono)
+                    elif enable_driver_stats:
+                        drv_ok, drv_raw, _ = _run_shell(
+                            adb,
+                            "logcat",
+                            "-v",
+                            "monotonic",
+                            "-d",
+                            "-t",
+                            "200",
+                            "-s",
+                            f"{DRIVER_STATS_TAG}:I",
+                            timeout=cmd_timeout_s,
+                        )
+                        if drv_ok and drv_raw:
+                            correlator.ingest_lines(drv_raw.splitlines(), host_mono_s=now_mono)
+                    drv_snap = redact_obj(correlator.snapshot(now_host_mono_s=now_mono), adb)
+                    record["driver_stats"] = drv_snap
+                    if eff_clock_unc_ms is not None:
+                        record["clock_uncertainty_ms"] = eff_clock_unc_ms
+                if package_metadata is not None:
+                    record["package_metadata"] = redact_obj(package_metadata, adb)
 
                 for trig in wd_step["triggers"]:
                     snapshot_window = list(preceding) + [record]
@@ -1965,43 +2037,135 @@ def run_telemetry(
 # ---------------------------------------------------------------------------
 
 
-def register_telemetry_cli(sub: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> None:
-    tel = sub.add_parser(
-        "telemetry",
-        help="stream 1 Hz presentation cadence telemetry with auto-layer discovery and stall watchdog",
-        parents=[device_parent],
-    )
-    tel.add_argument("--package", help="target Android package (defaults to foreground package)")
-    tel.add_argument("--surface-layer", help="manual SurfaceFlinger layer name override")
-    tel.add_argument("--out", metavar="DIR", help="output directory for timeline.jsonl and incidents/")
-    tel.add_argument("--duration", type=float, metavar="SEC", help="optional capture duration in seconds")
-    tel.add_argument(
+def _add_telemetry_run_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--package", help="target Android package (defaults to foreground package)")
+    parser.add_argument("--surface-layer", help="manual SurfaceFlinger layer name override")
+    parser.add_argument("--out", metavar="DIR", help="output directory for timeline.jsonl and incidents/")
+    parser.add_argument("--duration", type=float, metavar="SEC", help="optional capture duration in seconds")
+    parser.add_argument(
         "--interval",
         type=float,
         default=DEFAULT_INTERVAL_S,
         metavar="SEC",
         help="timeline emission interval in seconds (default 1.0)",
     )
-    tel.add_argument(
+    parser.add_argument(
         "--stall-sec",
         type=float,
         default=DEFAULT_STALL_SEC,
         metavar="SEC",
         help="elapsed no-present seconds before emitting an incident bundle (default 15.0)",
     )
-    tel.add_argument(
+    parser.add_argument(
         "--stall-followup-sec",
         type=float,
         default=DEFAULT_STALL_FOLLOWUP_SEC,
         metavar="SEC",
         help="elapsed no-present seconds before capturing a follow-up bundle (default 60.0)",
     )
-    tel.add_argument(
+    parser.add_argument(
         "--no-screenshot",
         action="store_true",
         help="skip screenshot capture inside incident bundles",
     )
-    _add_optional_flag(tel, "--json", action="store_true", help="emit JSON output")
+    parser.add_argument(
+        "--driver-stats",
+        action="store_true",
+        help=f"ingest optional {DRIVER_STATS_TAG} JSON lines from logcat -v monotonic",
+    )
+    parser.add_argument("--icd-variant", choices=("baseline", "diagnostic", "unknown"), help="installed ICD variant")
+    parser.add_argument("--icd-sha256", help="SHA-256 hex digest of installed ICD binary")
+    parser.add_argument("--icd-path", help="local path to ICD binary to hash into run metadata")
+    parser.add_argument("--meta-json", help="optional package meta.json path for run metadata")
+    _add_optional_flag(parser, "--json", action="store_true", help="emit JSON output")
+
+
+def register_telemetry_cli(sub: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> None:
+    tel = sub.add_parser(
+        "telemetry",
+        help="stream 1 Hz presentation cadence telemetry, stamp contact sheets, or open the local HUD",
+        parents=[device_parent],
+    )
+    _add_telemetry_run_flags(tel)
+
+    tel_sub = tel.add_subparsers(dest="telemetry_command", required=False)
+
+    for name, desc in (
+        ("run", "stream 1 Hz presentation cadence telemetry with auto-layer discovery and stall watchdog"),
+        ("watch", "alias for `telemetry run`"),
+    ):
+        p_run = tel_sub.add_parser(name, help=desc, parents=[device_parent])
+        _add_telemetry_run_flags(p_run)
+
+    p_stamp = tel_sub.add_parser(
+        "stamp",
+        help="stamp captured frames and a contact sheet deterministically from a timeline JSONL (host-only)",
+    )
+    p_stamp.add_argument("--timeline", required=True, help="path to timeline.jsonl")
+    p_stamp.add_argument("--frames-dir", required=True, help="directory of captured frames + sidecar JSON")
+    p_stamp.add_argument("--out", required=True, help="output directory for stamped frames and contact sheet")
+    p_stamp.add_argument("--header", help="optional header.json path")
+    p_stamp.add_argument("--cols", type=int, default=4, help="contact sheet columns (default 4)")
+    p_stamp.add_argument("--format", choices=("auto", "png", "ppm"), default="auto", help="output format")
+    p_stamp.add_argument("--max-delta-s", type=float, default=2.0, help="max join window in seconds (default 2.0)")
+    _add_optional_flag(p_stamp, "--json", action="store_true", help="emit JSON output")
+
+    p_view = tel_sub.add_parser(
+        "view",
+        help="serve the thin local live/replay web-viewer HUD for a timeline JSONL (host-only)",
+    )
+    p_view.add_argument("timeline", help="path to timeline.jsonl")
+    p_view.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
+    p_view.add_argument("--port", type=int, default=0, help="listen port (default 0 = ephemeral free port)")
+    p_view.add_argument("--open", action="store_true", help="open HUD URL in default browser")
+    _add_optional_flag(p_view, "--json", action="store_true", help="emit JSON output")
+
+
+def handle_telemetry_host_cli(args: argparse.Namespace) -> int | None:
+    """Handle host-only `telemetry stamp` and `telemetry view` subcommands without ADB.
+
+    Returns `None` when `args` requires a device (`run`, `watch`, or flat `telemetry`).
+    """
+    subcmd = getattr(args, "telemetry_command", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if subcmd == "stamp":
+        from .stamp import stamp_frames_and_contact_sheet
+
+        try:
+            res = stamp_frames_and_contact_sheet(
+                timeline_path=args.timeline,
+                frames_dir=args.frames_dir,
+                out_dir=args.out,
+                header_path=getattr(args, "header", None),
+                cols=int(getattr(args, "cols", 4)),
+                output_format=str(getattr(args, "format", "auto")),
+                max_delta_s=float(getattr(args, "max_delta_s", 2.0)),
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"stamped {res['frame_count']} frames -> {res['contact_sheet_path']} (sha256={res['contact_sheet_sha256'][:12]})")
+        return 0
+
+    if subcmd == "view":
+        from .telemetry_view import serve_telemetry_view
+
+        return serve_telemetry_view(
+            args.timeline,
+            host=str(getattr(args, "host", "127.0.0.1")),
+            port=int(getattr(args, "port", 0)),
+            open_browser=bool(getattr(args, "open", False)),
+            as_json=as_json,
+        )
+
+    return None
 
 
 def handle_telemetry_cli(adb: Any, args: argparse.Namespace, device_dir: Path | None = None) -> int:
@@ -2013,6 +2177,15 @@ def handle_telemetry_cli(adb: Any, args: argparse.Namespace, device_dir: Path | 
         stamp = dt.datetime.now(tz=dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
         base = device_dir if device_dir is not None else Path("runs/phone-lab-runs") / getattr(adb, "tag", "unknown")
         out_dir = base / "telemetry" / stamp
+
+    pkg_meta = None
+    if any(getattr(args, k, None) for k in ("icd_variant", "icd_sha256", "icd_path", "meta_json")):
+        pkg_meta = build_package_metadata(
+            variant=getattr(args, "icd_variant", None),
+            icd_sha256=getattr(args, "icd_sha256", None),
+            icd_path=getattr(args, "icd_path", None),
+            meta_json_path=getattr(args, "meta_json", None),
+        )
 
     def _terminate(signum: int, frame: Any) -> None:
         raise KeyboardInterrupt
@@ -2036,6 +2209,8 @@ def handle_telemetry_cli(adb: Any, args: argparse.Namespace, device_dir: Path | 
             stall_sec=float(getattr(args, "stall_sec", DEFAULT_STALL_SEC)),
             stall_followup_sec=float(getattr(args, "stall_followup_sec", DEFAULT_STALL_FOLLOWUP_SEC)),
             no_screenshot=bool(getattr(args, "no_screenshot", False)),
+            enable_driver_stats=bool(getattr(args, "driver_stats", False)),
+            package_metadata=pkg_meta,
             on_record=_emit_rec,
         )
         if as_json:
