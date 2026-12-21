@@ -10,11 +10,11 @@ device proof yet or the proof missed its target), `planned`.
 |---|---|---|---|---|
 | List every display with SurfaceFlinger id, logical id, size, state, role (`python3 -m phonelab inventory`) | `phonelab/displays.py`: `parse_surfaceflinger`, `parse_dumpsys_display`, `join`, `inventory`, `to_json`; `phonelab/__main__.py` `inventory` | `tests/test_displays.py` (5 tests on captured `dumpsys` fixtures) | `runs/phone-lab-runs/overnight-20260927/inventory-before-demo.json` | proven |
 | Live capture of every non-ignored display with measured fps and capture time, re-discovered every 2 s so Cua displays come and go | `phonelab/capture.py`: `DisplayCapture`, `CaptureManager.rediscover/state/frame/frames` (threads keyed on `uniqueId`) | `tests/test_capture.py` (sf id churn, OFF skip, lookup by sf id / uniqueId / `logical-<n>`) | `runs/phone-lab-runs/overnight-20260927/state-samples-2min-run2-summary.json` (Cua display 1.4–2.0 fps; inner panel 0.25 fps, see Known limits) | proven for the Cua display; implemented for display 0 (below the 0.8 fps target) |
-| Viewer page: panels per display, role badges, fps/age footer, OFF placeholder, error text, connection dot, Freeze button | `phonelab/server.py`: `ViewerHandler` `GET /`, `GET /api/state`, `GET /frame/<sf_id|uniqueId|logical-n>.jpg`; `phonelab/ui/index.html` | none (vanilla page); `/api/state` shape exercised by `skills/phone-lab-verify/scripts/verify.py` | `runs/phone-lab-runs/overnight-20260927/viewer-run2-page.txt` (page text) and the cockpit's browser inspection | proven |
+| Viewer page: panels per display, role badges, fps/age footer, OFF placeholder, error text, connection dot, Freeze button | `phonelab/server.py`: `ViewerHandler` `GET /`, `GET /api/state`, `GET /frame/<sf_id|uniqueId|logical-n>.jpg`; `phonelab/ui/index.html` | none (vanilla page) | `runs/phone-lab-runs/overnight-20260927/viewer-run2-page.txt` (page text) and the cockpit's browser inspection | proven |
 | Cua panel labelled with session label, package, lease countdown, last action and result; foreign Cua displays show "session unknown" | `phonelab/sessions.py`: `SessionRecord`, `Registry.write/load_all/by_display`; `phonelab/capture.py` `CaptureManager.sessions_now`; `phonelab/cua.py` `demo` writes the record | `tests/test_sessions.py` (4), `tests/test_compose.py::test_unknown_agent_session_still_renders` | `state-samples-2min-run2.jsonl` (`displays[].session` with `lease_remaining_now_ms`, `last_action`) | proven |
 | Freeze-frame: labelled composite PNG plus JSON manifest with sha256 per panel, status bar cropped from human panels; last ten manifests listable | `phonelab/server.py`: `compose`, `freeze`, `recent_freezes`; `POST /api/freeze`, `GET /api/freezes` | `tests/test_compose.py` (5: manifest schema, crop, truncation, freeze files, ordering) | `runs/phone-lab-runs/overnight-20260927/freeze-validation.txt` (13/13 checks) and `freeze-proof.{png,json}` | proven |
 | `python3 -m phonelab cua demo` drives the synthetic fixture on a Cua display: create, launch, renew every 10 s, tap the counter, retry stale frames, keep the registry current, clean stop | `phonelab/cua.py`: `CuaDriver.call/create/launch/inspect/renew/snapshot/tap/stop`, `fixture_state`, `demo` | `tests/test_cua.py` (7, fake `cua-driver` binary) | `runs/phone-lab-runs/overnight-20260927/demo-run1.log` (85/85 taps `ok`, counter 0→85, clean stop) | proven |
-| Serial never appears in UI, logs, manifests, tests | `phonelab/adb.py` `Adb.redact`; every log line and error goes through it; `verify.py` greps the checkout | `tests/test_cua.py::test_error_message_is_redacted` | `grep -rn "$(adb get-serialno)"` clean before every commit (recorded in `proof/slice-1-live-viewer/PROOF.md`) | proven |
+| Serial never appears in UI, logs, manifests, tests | `phonelab/adb.py` `Adb.redact`; every log line and error goes through it | `tests/test_cua.py::test_error_message_is_redacted` | `grep -rn "$(adb get-serialno)"` clean before every commit (recorded in `proof/slice-1-live-viewer/PROOF.md`) | proven |
 | Cover panel (OFF) is shown as a placeholder and never captured | `phonelab/capture.py` (`state == "OFF"` → `error "display off"`), `compose` placeholder | `tests/test_capture.py`, `tests/test_compose.py` | `state-samples-2min-run2-summary.json` (Outer Display: OFF, never captured) | proven |
 
 ## Slice 2 — Cross-display element refs
@@ -74,11 +74,21 @@ screenshot-fixture mode (no Gateway, no personal data); packet
 | treedump clears the UiAutomation node cache before every tree read | `tools/treedump/.../Main.java` `handleTree` | none (device behaviour) | `runs/phone-lab-runs/openclaw-pr-proof-20260929/events.jsonl` `stale-tree`: old jar missed a reopened drawer that `uiautomator dump` saw; new jar sees it | proven |
 | `TreeDumper.tree()` restart pushes the jar and retries the connect | `phonelab/tree.py` | `tests/test_tree.py::test_restart_without_start_pushes_the_jar` | `runs/phone-lab-runs/openclaw-pr-proof-20260929/events.jsonl` `no-push-on-restart`, `foreign-uiautomator` | proven |
 
-## Journeys skill (2026-10-06)
+## Retired skills
 
-| Feature | Modules / endpoints | Automated tests | Device proof | Status |
-|---|---|---|---|---|
-| Plain-English journey (`<journey name><description><actions><action>`, optional `<app package>`) compiled once by an agent from a live `phonelab tree` read into a trail script, each step named with its sentence; `trail record`, then `trail replay --times N` with no LLM; Journeys-style results markdown. Helpers: journey XML → script skeleton (`TODO` lines block `record`; app allow-list), run dirs → results. `name` lines are kept verbatim (quotes and apostrophes survive) through trail, `run.json`, `step.json`, log lines and the trace viewer | `skills/phone-lab-journey/SKILL.md`, `scripts/journey_to_script.py`, `scripts/journey_results.py`, `examples/fixture-increment.{xml,trail.txt}`; `phonelab/trails.py` `parse_script_line` (`name` before `shlex`) | `tests/test_journey_skill.py` (10), `tests/test_trails.py::test_name_line_keeps_sentence_verbatim`, `tests/test_replay.py::test_journey_sentence_names_carry_into_record_and_replay_runs` | `runs/phone-lab-runs/pixel-10-pro-fold/journey-skill-20261006-100424/` (`journey-result.md`: record 4/4, replay 2/2 pass 8/8, agent-only, 15.1 s each; `trace-api-observation.txt`); `proof/journey-skill/PROOF.md` | proven |
+Removed from `main` after pre-prune commit
+`e822e5155d2dc0542bd4e9315c8fd0ce8fc1744a`; git history is the archive.
+
+- **Slice 1 viewer acceptance loop** (`skills/phone-lab-verify/`, including
+  `scripts/verify.py` and `tests/test_verify_runs_dir.py`) — retired.
+- **XML journey compiler and results formatter** (`skills/phone-lab-journey/`,
+  including `scripts/journey_to_script.py`, `scripts/journey_results.py`,
+  examples, and `tests/test_journey_skill.py`) — retired. `phonelab/trails.py`
+  verbatim `name` line support remains in place (covered by
+  `tests/test_trails.py::test_name_line_keeps_sentence_verbatim` and
+  `tests/test_replay.py::test_journey_sentence_names_carry_into_record_and_replay_runs`).
+- **Vendored Compose adaptive skill** (`skills/adaptive/`, Apache-2.0) —
+  removed.
 
 ## Shared machine (2026-09-27, proven with two phones)
 
