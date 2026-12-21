@@ -14,6 +14,7 @@ Strict lock acquisition ordering (deadlock-free):
 """
 from __future__ import annotations
 
+import contextvars
 import errno
 import fcntl
 import hashlib
@@ -36,8 +37,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .adb import AdbError, device_tag, redact_text
+from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_RESTORE, OwnerHandoff
 
 LOCK_EXIT_CODE = 4
+_ACTIVE_GUARD_TOKEN: contextvars.ContextVar[tuple[str, int, str] | None] = contextvars.ContextVar(
+    "phonelab_active_guard_token", default=None
+)
 LOCK_SCHEMA = "smoky.device-lock.v1"
 QUARANTINE_SCHEMA = "smoky.device-quarantine.v1"
 RECONCILE_SCHEMA = "smoky.device-reconcile.v1"
@@ -53,6 +58,7 @@ ENV_LEASE_OWNER = "PHONELAB_LEASE_OWNER"
 ENV_LEASE_DEVICE = "PHONELAB_LEASE_DEVICE"
 ENV_LEASE_PGID = "PHONELAB_LEASE_PGID"
 ENV_LOCK_WAIT_S = "PHONELAB_LOCK_WAIT_S"
+ENV_SESSION_JOURNAL_ID = "PHONELAB_SESSION_JOURNAL_ID"
 
 VALID_LEASE_PHASES = frozenset({"idle", "ui", "compute"})
 NETWORK_FS_TYPES = frozenset(
@@ -1128,6 +1134,10 @@ def lock_status(
             "authority_host": pool_host.strip() if pool_host and pool_host.strip() else None,
             "authority_conflict": pool_conflict,
             "stale_holder": None,
+            "unresolved_journal": False,
+            "unresolved_journals": [],
+            "wait_restore": False,
+            "handoff_code": None,
             "lock": None,
             "quarantine": None,
             "last_reconciliation": None,
@@ -1207,11 +1217,18 @@ def lock_status(
         ):
             authority_conflict = True
 
+        from .journal import list_unresolved_journals
+
+        unresolved_journals = list_unresolved_journals(resolved, key)
+        has_unresolved = bool(unresolved_journals)
+        wait_restore = any(j.get("status") == "wait_restore" for j in unresolved_journals)
+        handoff_code = WAIT_RESTORE if wait_restore else None
+
         return {
             "device": key,
             "lock_dir": str(resolved),
             "locked": live,
-            "busy": bool(live or quarantined or contended),
+            "busy": bool(live or quarantined or contended or has_unresolved),
             "contended": contended,
             "expired": expired,
             "quarantined": quarantined,
@@ -1221,6 +1238,10 @@ def lock_status(
             "authority_host": authority_host,
             "authority_conflict": authority_conflict,
             "stale_holder": stale_holder,
+            "unresolved_journal": has_unresolved,
+            "unresolved_journals": unresolved_journals,
+            "wait_restore": wait_restore,
+            "handoff_code": handoff_code,
             "lock": sanitized_lock,
             "quarantine": sanitized_quarantine,
             "last_reconciliation": _sanitize_lock_record(last_reconcile),
@@ -1245,6 +1266,10 @@ def acquire_lock(
     workload: str | None = None,
     phase: str = "idle",
     mode: str = "persistent",
+    session: bool = False,
+    adb: Any = None,
+    pool_config: Any = None,
+    journal_role: str | None = None,
     require_credentials: bool = False,
     token: str | None = None,
     generation: int | None = None,
@@ -1253,23 +1278,80 @@ def acquire_lock(
     env: Mapping[str, str] | None = None,
     fs_type_probe: Callable[[Path], str | None] | None = None,
     token_probe: Callable[[int], str | None] | None = None,
+    value_reader: Callable[..., Any] | None = None,
+    value_writer: Callable[..., Any] | None = None,
+    identity_probe: Callable[..., Any] | None = None,
+    process_stopper: Callable[..., Any] | None = None,
+    file_remover: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Acquire or refresh a lease. `default_pid` applies only to new leases, not a refresh of a tracked holder."""
+    from .journal import (
+        SESSION_TTL_GUIDANCE,
+        list_journal_paths,
+        open_session_journal,
+        recover_device_journals,
+        resolve_device_role,
+    )
+
     if not owner or not owner.strip():
         raise LockError("lock owner must be non-empty", reason="invalid_owner")
     eff_ttl = float(ttl_seconds) if ttl_seconds is not None else float(ttl_s)
     if eff_ttl <= 0:
         raise LockError("lock ttl_s must be positive", reason="invalid_ttl")
 
+    eff_mode = "session" if session else mode
     key = _sanitize_key(device)
     resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
     validate_authority(resolved, pool_host=pool_host, env=env, fs_type_probe=fs_type_probe)
+
+    eff_role = journal_role
+    if session or pool_config is not None or journal_role is not None:
+        if eff_role is None:
+            eff_role = resolve_device_role(
+                device_key=key,
+                serial=getattr(adb, "serial", None) if adb is not None else None,
+                pool_config=pool_config,
+            )
+        elif eff_role not in ("lab", "personal"):
+            raise LockError(
+                f"unknown device role {eff_role!r}; failing closed",
+                reason="unknown_role",
+                retryable=False,
+                exit_code=3,
+            )
 
     meta_path, mutex_path, _exec_path, quarantine_path = _paths_for(resolved, key)
     token_path, gen_path, _uiauto_path = _aux_paths_for(resolved, key)
     env_tok, env_gen, _env_owner, _env_pgid = _read_env_credentials(key, env)
     eff_tok = token if token is not None else env_tok
     eff_gen = generation if generation is not None else env_gen
+
+    # D9: Check unresolved journals before admitting new work (skip only for same-owner refresh of live session).
+    needs_recovery_check = False
+    with _mutex(mutex_path):
+        now_pre = time.time()
+        existing_pre = _read_json_nofollow(meta_path)
+        same_live_session = bool(
+            existing_pre is not None
+            and _is_live_lock(existing_pre, now=now_pre)
+            and existing_pre.get("owner") == owner
+            and existing_pre.get("mode") == "session"
+        )
+        if not same_live_session and list_journal_paths(resolved, key):
+            needs_recovery_check = True
+    if needs_recovery_check:
+        recover_device_journals(
+            key,
+            lock_dir=resolved,
+            adb=adb,
+            role=eff_role,
+            pool_config=pool_config,
+            value_reader=value_reader,
+            value_writer=value_writer,
+            process_stopper=process_stopper,
+            file_remover=file_remover,
+            identity_probe=identity_probe,
+        )
 
     with _mutex(mutex_path):
         now = time.time()
@@ -1348,7 +1430,7 @@ def acquire_lock(
                     ),
                     workload=workload if workload is not None else existing.get("workload"),
                     phase=phase if phase != "idle" else str(existing.get("phase") or "idle"),
-                    mode=str(existing.get("mode") or mode),
+                    mode=str(existing.get("mode") or eff_mode),
                     require_credentials=bool(existing.get("require_credentials") or require_credentials),
                     generation=stored_gen,
                     token_sha256=str(stored_digest),
@@ -1358,11 +1440,15 @@ def acquire_lock(
                     note=existing.get("note"),
                     token_probe=token_probe,
                 )
+                if existing.get("session_journal_id"):
+                    payload["session_journal_id"] = existing["session_journal_id"]
                 _write_json_atomic(meta_path, payload)
                 ret = dict(payload)
                 if raw_token:
                     ret["lease_token"] = raw_token
                 ret["token_file"] = str(token_path)
+                if existing.get("mode") == "session" or session:
+                    ret["session_ttl_guidance"] = SESSION_TTL_GUIDANCE
                 return ret
 
         eff_authority = authority_host if authority_host is not None else (host if host is not None else _local_host_id())
@@ -1383,7 +1469,7 @@ def acquire_lock(
             process_start_token=process_start_token,
             workload=workload,
             phase=phase,
-            mode=mode,
+            mode=eff_mode,
             require_credentials=require_credentials,
             generation=new_gen,
             token_sha256=new_digest,
@@ -1391,10 +1477,24 @@ def acquire_lock(
             pgid=pgid,
             token_probe=token_probe,
         )
+        if session:
+            journal = open_session_journal(
+                key,
+                owner=owner,
+                generation=new_gen,
+                mode="session",
+                lock_dir=resolved,
+                adb=adb,
+                role=eff_role,
+                authority_host=eff_authority,
+            )
+            payload["session_journal_id"] = journal["journal_id"]
         _write_json_atomic(meta_path, payload)
         ret = dict(payload)
         ret["lease_token"] = new_token
         ret["token_file"] = str(token_path)
+        if session:
+            ret["session_ttl_guidance"] = SESSION_TTL_GUIDANCE
         return ret
 
 
@@ -1497,6 +1597,8 @@ def renew_lock(
             note=existing.get("note"),
             token_probe=token_probe,
         )
+        if existing.get("session_journal_id"):
+            payload["session_journal_id"] = existing["session_journal_id"]
         _write_json_atomic(meta_path, payload)
         return payload
 
@@ -1510,8 +1612,23 @@ def release_lock(
     token: str | None = None,
     generation: int | None = None,
     env: Mapping[str, str] | None = None,
+    adb: Any = None,
+    value_reader: Callable[..., Any] | None = None,
+    value_writer: Callable[..., Any] | None = None,
+    process_stopper: Callable[..., Any] | None = None,
+    file_remover: Callable[..., Any] | None = None,
+    identity_probe: Callable[..., Any] | None = None,
+    is_safe_inactive: Callable[[], bool] | None = None,
+    drain_timeout_s: float = 5.0,
+    finalize_journal_on_release: bool = True,
 ) -> dict[str, Any]:
-    """Release `device`'s lock file if present (enforcing owner/token/generation unless `force=True`)."""
+    """Release `device`'s lock file and finalize any bound session journals.
+
+    If journal finalization is incomplete or uncertain, retains the journal and raises
+    `OwnerHandoff(WAIT_RESTORE)` (exit 20) — NEVER returns success.
+    """
+    from .journal import finalize_journal, list_journal_paths
+
     key = _sanitize_key(device)
     resolved = resolve_lock_dir(lock_dir)
     meta_path, mutex_path, _exec_path, _quarantine_path = _paths_for(resolved, key)
@@ -1527,23 +1644,61 @@ def release_lock(
     with _mutex(mutex_path):
         now = time.time()
         existing = _read_json_nofollow(meta_path)
-        if existing is None:
+        pending_journals = list_journal_paths(resolved, key) if finalize_journal_on_release else []
+        if existing is None and not pending_journals:
             return {"released": False, "device": key, "reason": "not_locked"}
-        _validate_lock_payload(existing, meta_path)
-        if not force and _is_live_lock(existing, now=now):
-            _verify_lease_credentials(key, existing, owner=owner, token=eff_tok, generation=eff_gen)
-        elif not force and (eff_tok is not None or eff_gen is not None):
-            _verify_lease_credentials(key, existing, owner=owner, token=eff_tok, generation=eff_gen)
+        if existing is not None:
+            _validate_lock_payload(existing, meta_path)
+            if not force and _is_live_lock(existing, now=now):
+                _verify_lease_credentials(key, existing, owner=owner, token=eff_tok, generation=eff_gen)
+            elif not force and (eff_tok is not None or eff_gen is not None):
+                _verify_lease_credentials(key, existing, owner=owner, token=eff_tok, generation=eff_gen)
+
+    # Finalize unresolved journals outside the metadata mutex (finalize_journal acquires mutex internally).
+    # `--force` overrides owner mismatch, NEVER bypasses D8/D9 journal recovery.
+    journal_summaries: list[dict[str, Any]] = []
+    if pending_journals:
+        for _jpath, jdata in pending_journals:
+            jid = str(jdata.get("journal_id") or "")
+            summary = finalize_journal(
+                key,
+                lock_dir=resolved,
+                journal_id=jid or None,
+                adb=adb,
+                recovery_mode=existing is None,
+                drain_timeout_s=drain_timeout_s,
+                require_confirmed_identity=True,
+                value_reader=value_reader,
+                value_writer=value_writer,
+                process_stopper=process_stopper,
+                file_remover=file_remover,
+                identity_probe=identity_probe,
+                is_safe_inactive=is_safe_inactive,
+            )
+            journal_summaries.append(summary)
+
+    with _mutex(mutex_path):
+        existing_after = _read_json_nofollow(meta_path)
+        if existing_after is None:
+            return {
+                "released": bool(journal_summaries),
+                "device": key,
+                "reason": "journals_finalized" if journal_summaries else "not_locked",
+                "journal_summaries": journal_summaries,
+            }
         _assert_not_symlink(meta_path)
         meta_path.unlink(missing_ok=True)
         _assert_not_symlink(token_path)
         token_path.unlink(missing_ok=True)
-        return {
+        out: dict[str, Any] = {
             "released": True,
             "device": key,
-            "owner": existing.get("owner"),
-            "generation": existing.get("generation"),
+            "owner": existing_after.get("owner"),
+            "generation": existing_after.get("generation"),
         }
+        if journal_summaries:
+            out["journal_summaries"] = journal_summaries
+        return out
 
 
 def transition_lease_phase(
@@ -1642,8 +1797,23 @@ def reconcile_lock(
     pid_probe: Callable[[int], bool] | None = None,
     token_probe: Callable[[int], str | None] | None = None,
     busy_patterns: Sequence[str] = DEFAULT_BUSY_PROCESSES,
+    pool_config: Any = None,
+    local_host: str | None = None,
+    value_reader: Callable[..., Any] | None = None,
+    value_writer: Callable[..., Any] | None = None,
+    process_stopper: Callable[..., Any] | None = None,
+    file_remover: Callable[..., Any] | None = None,
+    identity_probe: Callable[..., Any] | None = None,
+    is_safe_inactive: Callable[[], bool] | None = None,
+    drain_timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Explicitly reconcile host+device state and clear dirty-device quarantine for the next clean `acquire`."""
+    """Explicitly reconcile host+device state and clear dirty-device quarantine for the next clean `acquire`.
+
+    D8/D9: Always checks and recovers retained session journals BEFORE clearing expired
+    persistent leases or quarantine. Never bypasses `WAIT_RESTORE`.
+    """
+    from .journal import list_journal_paths, recover_device_journals
+
     if not owner or not owner.strip():
         raise LockError("reconcile owner must be non-empty", reason="invalid_owner")
     if not reason or not reason.strip():
@@ -1654,115 +1824,148 @@ def reconcile_lock(
     meta_path, mutex_path, exec_path, quarantine_path = _paths_for(resolved, key)
     reconcile_path = _reconcile_path_for(resolved, key)
 
-    with _mutex(mutex_path):
-        now = time.time()
-        exec_fd = _open_nofollow_rw(exec_path)
+    # Check exclusive authority first and recover retained journals BEFORE clearing stale leases or quarantine.
+    exec_fd = _open_nofollow_rw(exec_path)
+    try:
         try:
-            try:
-                fcntl.flock(exec_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise LockError(
-                    f"device {key} still has an active guarded process holding execution lock",
-                    reason="active_holder",
-                ) from None
-            finally:
-                try:
-                    fcntl.flock(exec_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-        finally:
-            os.close(exec_fd)
+            fcntl.flock(exec_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LockError(
+                f"device {key} still has an active guarded process holding execution lock",
+                reason="active_holder",
+            ) from None
 
-        quarantine = _read_json_nofollow(quarantine_path)
-        existing = _read_json_nofollow(meta_path)
-        if existing is not None:
-            _validate_lock_payload(existing, meta_path)
-            stale_reason = _detect_stale_reason(existing, now=now, token_probe=token_probe)
-            if stale_reason is None:
-                raise LockError(
-                    f"device {key} has an active live lock held by {existing.get('owner')!r}",
-                    reason="active_holder",
-                )
-            quarantine = _persist_stale_quarantine(
-                key=key,
-                meta_path=meta_path,
-                quarantine_path=quarantine_path,
-                stale_reason=stale_reason,
-                stale_holder=existing,
-                existing_quarantine=quarantine,
-                now=now,
+        # Pre-check active live lock (do not finalize journals belonging to a live non-stale holder).
+        with _mutex(mutex_path):
+            now_pre = time.time()
+            existing_pre = _read_json_nofollow(meta_path)
+            if existing_pre is not None:
+                _validate_lock_payload(existing_pre, meta_path)
+                stale_pre = _detect_stale_reason(existing_pre, now=now_pre, token_probe=token_probe)
+                if stale_pre is None:
+                    raise LockError(
+                        f"device {key} has an active live lock held by {existing_pre.get('owner')!r}",
+                        reason="active_holder",
+                    )
+            has_journals = bool(list_journal_paths(resolved, key))
+
+        journal_summaries: list[dict[str, Any]] = []
+        if has_journals:
+            journal_summaries = recover_device_journals(
+                key,
+                lock_dir=resolved,
+                adb=adb,
+                pool_config=pool_config,
+                local_host=local_host,
+                value_reader=value_reader,
+                value_writer=value_writer,
+                process_stopper=process_stopper,
+                file_remover=file_remover,
+                identity_probe=identity_probe,
+                is_safe_inactive=is_safe_inactive,
+                drain_timeout_s=drain_timeout_s,
             )
 
-        was_quarantined = _is_active_quarantine(quarantine, now=now)
-        stale_holder = (
-            quarantine.get("stale_holder")
-            if isinstance(quarantine, dict) and isinstance(quarantine.get("stale_holder"), dict)
-            else None
-        )
-        sanitized_q = _sanitize_lock_record(quarantine)
-        cleared_reason = (
-            str(sanitized_q.get("quarantine_reason") or sanitized_q.get("reason"))
-            if isinstance(sanitized_q, dict) and (sanitized_q.get("quarantine_reason") or sanitized_q.get("reason"))
-            else None
-        )
-
-        # Verify stale holder process is gone on this host before clearing quarantine.
-        if stale_holder is not None:
-            holder_host = stale_holder.get("host")
-            holder_pid = stale_holder.get("pid")
-            if (
-                isinstance(holder_host, str)
-                and holder_host == socket.gethostname()
-                and isinstance(holder_pid, int)
-                and not isinstance(holder_pid, bool)
-            ):
-                if pid_probe is not None:
-                    still_alive = bool(pid_probe(holder_pid))
-                elif holder_pid == os.getpid():
-                    still_alive = False
-                else:
-                    tok = stale_holder.get("process_start_token")
-                    tok_str = tok if isinstance(tok, str) and tok else None
-                    still_alive = _is_same_host_pid_alive(holder_pid, tok_str, token_probe=token_probe)
-                if still_alive:
+        with _mutex(mutex_path):
+            now = time.time()
+            quarantine = _read_json_nofollow(quarantine_path)
+            existing = _read_json_nofollow(meta_path)
+            if existing is not None:
+                _validate_lock_payload(existing, meta_path)
+                stale_reason = _detect_stale_reason(existing, now=now, token_probe=token_probe)
+                if stale_reason is None:
                     raise LockError(
-                        f"stale holder pid {holder_pid} on {holder_host} is still alive; stop it before reconciling",
-                        reason="stale_holder_alive",
+                        f"device {key} has an active live lock held by {existing.get('owner')!r}",
+                        reason="active_holder",
                     )
-
-        probe_result: dict[str, Any]
-        if device_probe is not None:
-            probe_result = _run_reconcile_probe(device_probe, adb)
-        elif adb is not None:
-            busy = check_busy_processes(adb, patterns=busy_patterns)
-            if busy:
-                raise LockError(
-                    f"device {key} still has busy processes running: {', '.join(busy)}",
-                    reason="busy",
+                quarantine = _persist_stale_quarantine(
+                    key=key,
+                    meta_path=meta_path,
+                    quarantine_path=quarantine_path,
+                    stale_reason=stale_reason,
+                    stale_holder=existing,
+                    existing_quarantine=quarantine,
+                    now=now,
                 )
-            probe_result = {"ok": True, "checked_busy_processes": True, "busy": []}
-        else:
-            probe_result = {"ok": True, "checked_busy_processes": False}
 
-        reconcile_record = {
-            "schema": RECONCILE_SCHEMA,
-            "device": key,
-            "reconciled": True,
-            "was_quarantined": was_quarantined,
-            "owner": owner.strip(),
-            "reason": redact_text(reason.strip()),
-            "reconciled_at": _iso_utc(now),
-            "reconciled_at_epoch": now,
-            "host": socket.gethostname(),
-            "pid": os.getpid(),
-            "cleared_quarantine_reason": redact_text(cleared_reason) if cleared_reason else None,
-            "stale_holder": _sanitize_lock_record(stale_holder),
-            "device_probe": _sanitize_lock_record(probe_result) or probe_result,
-        }
-        _write_json_atomic(reconcile_path, reconcile_record)
-        _assert_not_symlink(quarantine_path)
-        quarantine_path.unlink(missing_ok=True)
-        return reconcile_record
+            was_quarantined = _is_active_quarantine(quarantine, now=now)
+            stale_holder = (
+                quarantine.get("stale_holder")
+                if isinstance(quarantine, dict) and isinstance(quarantine.get("stale_holder"), dict)
+                else None
+            )
+            sanitized_q = _sanitize_lock_record(quarantine)
+            cleared_reason = (
+                str(sanitized_q.get("quarantine_reason") or sanitized_q.get("reason"))
+                if isinstance(sanitized_q, dict) and (sanitized_q.get("quarantine_reason") or sanitized_q.get("reason"))
+                else None
+            )
+
+            # Verify stale holder process is gone on this host before clearing quarantine.
+            if stale_holder is not None:
+                holder_host = stale_holder.get("host")
+                holder_pid = stale_holder.get("pid")
+                if (
+                    isinstance(holder_host, str)
+                    and holder_host == socket.gethostname()
+                    and isinstance(holder_pid, int)
+                    and not isinstance(holder_pid, bool)
+                ):
+                    if pid_probe is not None:
+                        still_alive = bool(pid_probe(holder_pid))
+                    elif holder_pid == os.getpid():
+                        still_alive = False
+                    else:
+                        tok = stale_holder.get("process_start_token")
+                        tok_str = tok if isinstance(tok, str) and tok else None
+                        still_alive = _is_same_host_pid_alive(holder_pid, tok_str, token_probe=token_probe)
+                    if still_alive:
+                        raise LockError(
+                            f"stale holder pid {holder_pid} on {holder_host} is still alive; stop it before reconciling",
+                            reason="stale_holder_alive",
+                        )
+
+            probe_result: dict[str, Any]
+            if device_probe is not None:
+                probe_result = _run_reconcile_probe(device_probe, adb)
+            elif adb is not None:
+                busy = check_busy_processes(adb, patterns=busy_patterns)
+                if busy:
+                    raise LockError(
+                        f"device {key} still has busy processes running: {', '.join(busy)}",
+                        reason="busy",
+                    )
+                probe_result = {"ok": True, "checked_busy_processes": True, "busy": []}
+            else:
+                probe_result = {"ok": True, "checked_busy_processes": False}
+
+            reconcile_record: dict[str, Any] = {
+                "schema": RECONCILE_SCHEMA,
+                "device": key,
+                "reconciled": True,
+                "was_quarantined": was_quarantined,
+                "owner": owner.strip(),
+                "reason": redact_text(reason.strip()),
+                "reconciled_at": _iso_utc(now),
+                "reconciled_at_epoch": now,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "cleared_quarantine_reason": redact_text(cleared_reason) if cleared_reason else None,
+                "stale_holder": _sanitize_lock_record(stale_holder),
+                "device_probe": _sanitize_lock_record(probe_result) or probe_result,
+            }
+            if journal_summaries:
+                reconcile_record["journal_summaries"] = journal_summaries
+            _write_json_atomic(reconcile_path, reconcile_record)
+            _assert_not_symlink(quarantine_path)
+            quarantine_path.unlink(missing_ok=True)
+            return reconcile_record
+    finally:
+        try:
+            fcntl.flock(exec_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(exec_fd)
 
 
 def check_busy_processes(
@@ -1942,8 +2145,26 @@ def run_under_lock(
     device_selector: str | None = None,
     device_serial: str | None = None,
     kill_timeout_s: float | None = None,
+    adb: Any = None,
+    journal_role: str | None = None,
+    value_reader: Callable[..., Any] | None = None,
+    value_writer: Callable[..., Any] | None = None,
+    process_stopper: Callable[..., Any] | None = None,
+    file_remover: Callable[..., Any] | None = None,
+    identity_probe: Callable[..., Any] | None = None,
+    is_safe_inactive: Callable[[], bool] | None = None,
+    drain_timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Run `command` under an exclusive single-host lease with heartbeats, cancellation, and quiescence."""
+    """Run `command` under an exclusive single-host lease with heartbeats, cancellation, quiescence, and D8 journal."""
+    from .journal import (
+        finalize_journal,
+        get_active_journal,
+        list_journal_paths,
+        open_session_journal,
+        recover_device_journals,
+        resolve_device_role,
+    )
+
     cmd_list = [str(part) for part in command]
     if not cmd_list:
         raise LockError("lock run requires a command after --", reason="invalid_command", exit_code=2)
@@ -2010,6 +2231,20 @@ def run_under_lock(
         signal.signal(signal.SIGTERM, _on_signal)
         signals_installed = True
 
+    eff_role = journal_role
+    if eff_role is None:
+        if pool_config is not None or require_lab_role:
+            eff_role = resolve_device_role(
+                device_key=key,
+                query=device_selector,
+                serial=device_serial,
+                pool_config=pool_config,
+            )
+        else:
+            eff_role = "lab"
+    elif eff_role not in ("lab", "personal"):
+        raise LockError(f"unknown device role {eff_role!r}; failing closed", reason="unknown_role", exit_code=3)
+
     exec_fd: int | None = None
     acquired_fresh = False
     lease_token: str | None = None
@@ -2027,13 +2262,18 @@ def run_under_lock(
     quarantine_reason_out: str | None = None
     exit_code = 1
     holder_snapshot: dict[str, Any] | None = None
+    opened_journal_id: str | None = None
+    opened_journal_mode: str | None = None
+    journal_finalized = False
+    handoff_out: dict[str, Any] | None = None
 
     try:
         t_wait_start = time.monotonic()
         wait_deadline = t_wait_start + float(wait_timeout_s)
 
-        # Check for valid nested credential reuse (do not deadlock on parent's exec.lock).
+        # Check for valid nested credential reuse OR matching persistent `--session` lease.
         nested = False
+        outer_journal_id: str | None = None
         if env_tok and env_gen is not None:
             with _mutex(mutex_path):
                 now = time.time()
@@ -2049,8 +2289,63 @@ def run_under_lock(
                         lease_gen = env_gen
                         eff_owner = str(existing.get("owner") or eff_owner)
                         holder_snapshot = existing
+                        outer_journal_id = existing.get("session_journal_id")
+        elif owner:
+            with _mutex(mutex_path):
+                now = time.time()
+                quarantine = _read_json_nofollow(quarantine_path)
+                if not _is_active_quarantine(quarantine, now=now):
+                    existing = _read_json_nofollow(meta_path)
+                    if (
+                        existing is not None
+                        and _is_live_lock(existing, now=now)
+                        and existing.get("mode") == "session"
+                        and not existing.get("require_credentials")
+                        and existing.get("owner") == owner
+                    ):
+                        nested = True
+                        lease_token = _read_private_text(token_path) or None
+                        lease_gen = existing.get("generation")
+                        eff_owner = owner
+                        holder_snapshot = existing
+                        outer_journal_id = existing.get("session_journal_id")
+
+        if nested:
+            # Stack/join a child journal bound to the outer session lease generation.
+            outer_j = get_active_journal(key, lock_dir=resolved, journal_id=outer_journal_id)
+            if outer_j is not None and outer_j.get("status") == "open":
+                if lease_gen is not None:
+                    child_j = open_session_journal(
+                        key,
+                        owner=eff_owner,
+                        generation=int(lease_gen),
+                        mode="child",
+                        lock_dir=resolved,
+                        adb=adb,
+                        role=str(outer_j.get("role") or eff_role),
+                        parent_journal_id=str(outer_j.get("journal_id") or ""),
+                    )
+                    opened_journal_id = str(child_j["journal_id"])
+                    opened_journal_mode = "child"
 
         if not nested:
+            # D9: Check unresolved journals before admitting new work.
+            if list_journal_paths(resolved, key):
+                recover_device_journals(
+                    key,
+                    lock_dir=resolved,
+                    adb=adb,
+                    role=eff_role,
+                    pool_config=pool_config,
+                    value_reader=value_reader,
+                    value_writer=value_writer,
+                    process_stopper=process_stopper,
+                    file_remover=file_remover,
+                    identity_probe=identity_probe,
+                    is_safe_inactive=is_safe_inactive,
+                    drain_timeout_s=drain_timeout_s,
+                )
+
             exec_fd = _open_nofollow_rw(exec_path)
             poll_delay = 0.02
             while True:
@@ -2092,6 +2387,18 @@ def run_under_lock(
                         new_gen = _next_generation(gen_path, existing)
                         new_tok = secrets.token_hex(32)
                         _write_private_text_atomic(token_path, new_tok + "\n")
+                        jrec = open_session_journal(
+                            key,
+                            owner=eff_owner,
+                            generation=new_gen,
+                            mode="run",
+                            lock_dir=resolved,
+                            adb=adb,
+                            role=eff_role,
+                            authority_host=_local_host_id(),
+                        )
+                        opened_journal_id = str(jrec["journal_id"])
+                        opened_journal_mode = "run"
                         payload = _build_lock_payload(
                             key,
                             eff_owner,
@@ -2110,6 +2417,7 @@ def run_under_lock(
                             generation=new_gen,
                             token_sha256=_token_digest(new_tok),
                         )
+                        payload["session_journal_id"] = opened_journal_id
                         _write_json_atomic(meta_path, payload)
                         acquired_fresh = True
                         lease_token = new_tok
@@ -2143,6 +2451,9 @@ def run_under_lock(
         child_env[ENV_LEASE_GENERATION] = str(lease_gen or 0)
         child_env[ENV_LEASE_OWNER] = eff_owner
         child_env[ENV_LEASE_DEVICE] = key
+        child_env["PHONELAB_LOCK_DIR"] = str(resolved)
+        if opened_journal_id is not None:
+            child_env[ENV_SESSION_JOURNAL_ID] = opened_journal_id
 
         popen_stdout = stdout
         stdout_pipe_sink = None
@@ -2250,6 +2561,32 @@ def run_under_lock(
         if hb_thread is not None:
             hb_thread.join(timeout=2.0)
 
+        # Finalize ONLY the journal opened by this invocation (child never finalizes outer session!).
+        if opened_journal_id is not None:
+            try:
+                j_res = finalize_journal(
+                    key,
+                    lock_dir=resolved,
+                    journal_id=opened_journal_id,
+                    adb=adb,
+                    recovery_mode=False,
+                    drain_timeout_s=drain_timeout_s,
+                    require_confirmed_identity=True,
+                    value_reader=value_reader,
+                    value_writer=value_writer,
+                    process_stopper=process_stopper,
+                    file_remover=file_remover,
+                    identity_probe=identity_probe,
+                    is_safe_inactive=is_safe_inactive,
+                )
+                journal_finalized = bool(j_res.get("finalized", False))
+            except OwnerHandoff as exc:
+                journal_finalized = False
+                handoff_out = exc.to_payload(command="lock run")
+                exit_code = OWNER_HANDOFF_EXIT_CODE
+                if acquired_fresh and quarantine_reason_out is None:
+                    quarantine_reason_out = "wait_restore"
+
         if acquired_fresh:
             if quarantine_reason_out is not None or not quiesced:
                 reason = quarantine_reason_out or "unresolved_workload"
@@ -2272,6 +2609,7 @@ def run_under_lock(
                         lock_dir=resolved,
                         token=lease_token,
                         generation=lease_gen,
+                        finalize_journal_on_release=False,
                     )
                 except LockError:
                     with _mutex(mutex_path):
@@ -2301,8 +2639,8 @@ def run_under_lock(
             if old_sigterm is not None:
                 signal.signal(signal.SIGTERM, old_sigterm)
 
-    return {
-        "ok": exit_code == 0 and not quarantined_out,
+    result: dict[str, Any] = {
+        "ok": exit_code == 0 and not quarantined_out and handoff_out is None,
         "exit_code": exit_code,
         "device": key,
         "owner": eff_owner,
@@ -2315,7 +2653,13 @@ def run_under_lock(
         "quiesced": quiesced,
         "quarantined": quarantined_out,
         "quarantine_reason": quarantine_reason_out,
+        "journal_id": opened_journal_id,
+        "journal_mode": opened_journal_mode,
+        "journal_finalized": journal_finalized,
     }
+    if handoff_out is not None:
+        result["handoff"] = handoff_out
+    return result
 
 
 @contextmanager
@@ -2337,11 +2681,13 @@ def device_guard(
     pool_host: str | None = None,
     env: Mapping[str, str] | None = None,
     fs_type_probe: Callable[[Path], str | None] | None = None,
+    open_journal_if_fresh: bool = False,
 ) -> Iterator[dict[str, Any] | None]:
     """Cooperative whole-device execution guard with auto short leases, credentials, and helper exemption.
 
     - Enforces D3 single-host authority (local ADB server, local FS, matching authority host).
     - Transitions expired or dead-PID holders into dirty-device `quarantined` state (never blind takeover).
+    - Checks D9 unresolved journals before admitting new work.
     - Supports nested reuse inside `lock run` via `PHONELAB_LEASE_TOKEN` + `PHONELAB_LEASE_GENERATION`.
     - Acquires an automatic short lease (`LOCK_EX` on `.<device>.exec.lock`) when unleased and releases
       it with ownership/token/generation verification on exit.
@@ -2351,6 +2697,8 @@ def device_guard(
     if no_lock:
         yield None
         return
+
+    from .journal import finalize_journal, list_journal_paths, open_session_journal
 
     key = device_lock_key(adb)
     resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
@@ -2376,6 +2724,8 @@ def device_guard(
     acquired_by_guard = False
     acquired_token: str | None = None
     acquired_gen: int | None = None
+    opened_journal_id: str | None = None
+    guard_tok_reset: contextvars.Token[tuple[str, int, str] | None] | None = None
     existing_snapshot: dict[str, Any] | None = None
     lock_info: dict[str, Any]
     exec_fd: int | None = None
@@ -2466,9 +2816,19 @@ def device_guard(
                             retryable=True,
                         )
                 else:
+                    # D9: Block new work when unresolved journals exist for this device.
+                    unresolved = list_journal_paths(resolved, key)
+                    if unresolved:
+                        raise OwnerHandoff(
+                            WAIT_RESTORE,
+                            device=key,
+                            explanation="Unresolved session journal(s) block new work until recovery completes.",
+                            details={"journal_ids": [d.get("journal_id") for _p, d in unresolved]},
+                        )
                     new_gen = _next_generation(gen_path, existing)
                     new_tok = secrets.token_hex(32)
                     _write_private_text_atomic(token_path, new_tok + "\n")
+                    eff_mode = "run" if open_journal_if_fresh else "auto_short"
                     raw_lock = _build_lock_payload(
                         key,
                         eff_owner,
@@ -2477,19 +2837,35 @@ def device_guard(
                         command=command,
                         workload=workload,
                         phase=eff_phase,
-                        mode="auto_short",
+                        mode=eff_mode,
                         require_credentials=True,
                         generation=new_gen,
                         token_sha256=_token_digest(new_tok),
                         pgid=os.getpgrp(),
                         authority_host=_local_host_id(),
                     )
+                    if open_journal_if_fresh:
+                        jrec = open_session_journal(
+                            key,
+                            owner=eff_owner,
+                            generation=new_gen,
+                            mode="run",
+                            lock_dir=resolved,
+                            adb=adb,
+                            authority_host=_local_host_id(),
+                        )
+                        opened_journal_id = str(jrec["journal_id"])
+                        raw_lock["session_journal_id"] = opened_journal_id
                     _write_json_atomic(meta_path, raw_lock)
                     acquired_by_guard = True
                     acquired_token = new_tok
                     acquired_gen = new_gen
                     existing_snapshot = raw_lock
                     lock_info = _sanitize_lock_record(raw_lock) or raw_lock
+                    lock_info["lock_dir"] = str(resolved)
+                    if opened_journal_id is not None:
+                        lock_info["session_journal_id"] = opened_journal_id
+                        guard_tok_reset = _ACTIVE_GUARD_TOKEN.set((key, new_gen, new_tok))
 
         # Re-check generation before execution to rule out stale takeover races.
         with _mutex(mutex_path):
@@ -2526,15 +2902,42 @@ def device_guard(
 
         yield lock_info
     finally:
+        if guard_tok_reset is not None:
+            _ACTIVE_GUARD_TOKEN.reset(guard_tok_reset)
+        handoff_exc: OwnerHandoff | None = None
+        if opened_journal_id is not None:
+            try:
+                finalize_journal(
+                    key,
+                    lock_dir=resolved,
+                    journal_id=opened_journal_id,
+                    adb=adb,
+                    recovery_mode=False,
+                    require_confirmed_identity=True,
+                )
+            except OwnerHandoff as exc:
+                handoff_exc = exc
         if acquired_by_guard:
             try:
-                release_lock(
-                    key,
-                    owner=eff_owner,
-                    lock_dir=resolved,
-                    token=acquired_token,
-                    generation=acquired_gen,
-                )
+                if handoff_exc is not None:
+                    with _mutex(mutex_path):
+                        _persist_quarantine_direct(
+                            key=key,
+                            meta_path=meta_path,
+                            token_path=token_path,
+                            quarantine_path=quarantine_path,
+                            reason="wait_restore",
+                            holder=existing_snapshot,
+                        )
+                else:
+                    release_lock(
+                        key,
+                        owner=eff_owner,
+                        lock_dir=resolved,
+                        token=acquired_token,
+                        generation=acquired_gen,
+                        finalize_journal_on_release=False,
+                    )
             except Exception:
                 pass
         if exec_fd is not None:
@@ -2542,3 +2945,5 @@ def device_guard(
                 fcntl.flock(exec_fd, fcntl.LOCK_UN)
             finally:
                 os.close(exec_fd)
+        if handoff_exc is not None:
+            raise handoff_exc

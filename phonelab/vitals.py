@@ -905,9 +905,26 @@ def check_unplugged(sample: dict) -> dict:
 
 
 class BrightnessGuard:
-    """Context manager saving/restoring Android `screen_brightness` and `screen_brightness_mode`."""
+    """Context manager saving/restoring Android `screen_brightness` and `screen_brightness_mode`.
 
-    def __init__(self, adb: Any, target_level: int | None = None) -> None:
+    When a session journal context is active (`journal_id`, `lock_dir`, or active lease env vars),
+    mutations and teardown route through the single session journal authority with unchanged-value
+    and owner-edit protection. Standalone usage applies the same owner-edit check so no competing
+    restore authority can blindly overwrite owner changes.
+    """
+
+    def __init__(
+        self,
+        adb: Any,
+        target_level: int | None = None,
+        *,
+        lock_dir: str | Path | None = None,
+        owner: str | None = None,
+        token: str | None = None,
+        generation: int | None = None,
+        journal_id: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.adb = adb
         if target_level is not None:
             lvl = int(target_level)
@@ -916,34 +933,103 @@ class BrightnessGuard:
             self.target_level: int | None = lvl
         else:
             self.target_level = None
+        self.lock_dir = lock_dir
+        self.owner = owner
+        self.token = token
+        self.generation = generation
+        self.journal_id = journal_id
+        self.env = env
         self.original_level: str | None = None
         self.original_mode: str | None = None
+        self.applied_mode: str | None = None
+        self.applied_level: str | None = None
+        self._journal_op_ids: list[str] = []
+        self._journal_device: str | None = None
+        self._used_journal = False
         self._modified = False
 
     def __enter__(self) -> "BrightnessGuard":
+        if self.target_level is None:
+            return self
+
+        if self.journal_id or self.lock_dir is not None:
+            from .journal import apply_journaled_mutation
+            from .lock import device_lock_key
+
+            dev_key = device_lock_key(self.adb)
+            self._journal_device = dev_key
+            common = {
+                "device": dev_key,
+                "owner": self.owner,
+                "token": self.token,
+                "generation": self.generation,
+                "journal_id": self.journal_id,
+                "lock_dir": self.lock_dir,
+                "env": self.env,
+            }
+            mode_entry = apply_journaled_mutation(self.adb, "brightness_mode", "0", **common)
+            self.original_mode = mode_entry.get("original_value")
+            self.applied_mode = mode_entry.get("applied_value")
+            self._journal_op_ids.append(str(mode_entry["op_id"]))
+            try:
+                lvl_entry = apply_journaled_mutation(
+                    self.adb, "brightness", str(self.target_level), **common
+                )
+            except BaseException:
+                self._used_journal = True
+                self._modified = True
+                self.__exit__(None, None, None)
+                raise
+            self.original_level = lvl_entry.get("original_value")
+            self.applied_level = lvl_entry.get("applied_value")
+            self._journal_op_ids.append(str(lvl_entry["op_id"]))
+            self._used_journal = True
+            self._modified = True
+            return self
+
         lvl = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness").strip()
         mode = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness_mode").strip()
         self.original_level = lvl if lvl and lvl != "null" else None
         self.original_mode = mode if mode and mode != "null" else None
 
-        if self.target_level is not None:
-            self.adb.shell("settings", "put", "system", "screen_brightness_mode", "0")
-            self.adb.shell("settings", "put", "system", "screen_brightness", str(self.target_level))
-            self._modified = True
+        self.adb.shell("settings", "put", "system", "screen_brightness_mode", "0")
+        self.applied_mode = "0"
+        self.adb.shell("settings", "put", "system", "screen_brightness", str(self.target_level))
+        self.applied_level = str(self.target_level)
+        self._modified = True
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         if not self._modified:
             return False
+        if self._used_journal and self._journal_device is not None:
+            from .journal import restore_mutation_entries
+
+            try:
+                restore_mutation_entries(
+                    self._journal_device,
+                    list(self._journal_op_ids),
+                    journal_id=self.journal_id,
+                    lock_dir=self.lock_dir,
+                    adb=self.adb,
+                )
+            finally:
+                self._modified = False
+            return False
         try:
+            # Owner-edit protection: restore only if live value still matches what we applied.
             if self.original_mode is not None:
                 try:
-                    self.adb.shell("settings", "put", "system", "screen_brightness_mode", self.original_mode)
+                    live_mode = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness_mode").strip()
+                    if not live_mode or live_mode == self.applied_mode:
+                        self.adb.shell("settings", "put", "system", "screen_brightness_mode", self.original_mode)
                 except Exception:
                     pass
             if self.original_level is not None:
                 try:
-                    self.adb.shell("settings", "put", "system", "screen_brightness", self.original_level)
+                    live_lvl = _safe_shell(self.adb, "settings", "get", "system", "screen_brightness").strip()
+                    if not live_lvl or live_lvl == self.applied_level:
+                        self.adb.shell("settings", "put", "system", "screen_brightness", self.original_level)
                 except Exception:
                     pass
         finally:
@@ -1256,7 +1342,16 @@ def handle_vitals_cli(adb: Any, args: argparse.Namespace) -> int:
         return 2
 
 
-def _run_bench_body(adb: Any, args: argparse.Namespace, cmd: list[str]) -> tuple[int, dict]:
+def _run_bench_body(
+    adb: Any,
+    args: argparse.Namespace,
+    cmd: list[str],
+    *,
+    lock_info: dict[str, Any] | None = None,
+    lock_dir: str | Path | None = None,
+    lock_owner: str | None = None,
+    journal_id: str | None = None,
+) -> tuple[int, dict]:
     from .faults import capture_fault_snapshot, check_stuck_gpu, diff_fault_snapshots
 
     busy = check_live_busy_processes(adb)
@@ -1314,7 +1409,17 @@ def _run_bench_body(adb: Any, args: argparse.Namespace, cmd: list[str]) -> tuple
     cmd_ok = True
 
     brightness = getattr(args, "brightness", None)
-    guard_ctx = BrightnessGuard(adb, target_level=brightness)
+    eff_lock_dir = lock_dir if lock_dir is not None else getattr(args, "lock_dir", None)
+    eff_owner = lock_owner if lock_owner is not None else getattr(args, "lock_owner", None)
+    use_journal = brightness is not None and lock_info is not None and not getattr(args, "no_lock", False)
+    guard_ctx = BrightnessGuard(
+        adb,
+        target_level=brightness,
+        lock_dir=(eff_lock_dir or lock_info.get("lock_dir") or os.environ.get("PHONELAB_LOCK_DIR")) if use_journal else None,
+        owner=eff_owner or (str(lock_info.get("owner")) if use_journal and lock_info.get("owner") else None),
+        generation=int(lock_info["generation"]) if use_journal and isinstance(lock_info.get("generation"), int) else None,
+        journal_id=journal_id if use_journal else None,
+    )
     with guard_ctx:
         if interval > 0:
             sampler_thread = threading.Thread(target=_sampler, daemon=True)
@@ -1389,8 +1494,10 @@ def handle_bench_cli(adb: Any, args: argparse.Namespace) -> int:
 
     try:
         try:
+            from .handoff import OwnerHandoff  # type: ignore
             from .lock import LockError, device_guard  # type: ignore
         except ImportError:
+            OwnerHandoff = None  # type: ignore
             LockError = None  # type: ignore
             device_guard = None  # type: ignore
 
@@ -1403,12 +1510,29 @@ def handle_bench_cli(adb: Any, args: argparse.Namespace) -> int:
                 guard_kwargs["lock_dir"] = args.lock_dir
             if "command" in params:
                 guard_kwargs["command"] = "bench"
+            if "open_journal_if_fresh" in params and getattr(args, "brightness", None) is not None:
+                guard_kwargs["open_journal_if_fresh"] = True
             try:
-                with device_guard(adb, **guard_kwargs):
-                    exit_code, result = _run_bench_body(adb, args, cmd)
+                with device_guard(adb, **guard_kwargs) as linfo:
+                    jid = linfo.get("session_journal_id") if isinstance(linfo, dict) else None
+                    exit_code, result = _run_bench_body(
+                        adb,
+                        args,
+                        cmd,
+                        lock_info=linfo if isinstance(linfo, dict) else None,
+                        lock_dir=getattr(args, "lock_dir", None),
+                        lock_owner=getattr(args, "lock_owner", None),
+                        journal_id=str(jid) if jid else None,
+                    )
             except Exception as exc:
+                if OwnerHandoff is not None and isinstance(exc, OwnerHandoff):
+                    if as_json:
+                        print(json.dumps(exc.to_payload(command="bench"), indent=2))
+                    else:
+                        print(exc.format_text(), file=sys.stderr)
+                    return int(exc.exit_code)
                 if LockError is not None and isinstance(exc, LockError):
-                    raise VitalsGateError(str(exc), exit_code=4) from None
+                    raise VitalsGateError(str(exc), exit_code=int(getattr(exc, "exit_code", 4))) from None
                 raise
         else:
             exit_code, result = _run_bench_body(adb, args, cmd)
