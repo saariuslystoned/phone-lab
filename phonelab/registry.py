@@ -364,7 +364,7 @@ class _RaisingArgumentParser(RegistryArgumentParser):
 
 
 # ---------------------------------------------------------------------------
-# Authoritative typed specs: `lock` (5 subcommands) + top-10 by call volume
+# Authoritative typed specs: `lock` (6 subcommands) + top-10 by call volume
 # ---------------------------------------------------------------------------
 
 TYPED_SPECS: tuple[CommandSpec, ...] = (
@@ -440,7 +440,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
         mutating=True,
         uses_lock=True,
         evidence_class="control",
-        exit_codes=("0", "2", "4"),
+        exit_codes=("0", "2", "4", "20"),
         args=(
             ArgSpec(
                 dest="ttl",
@@ -448,6 +448,14 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 kind="float",
                 default=1800.0,
                 help="lock TTL in seconds (default 1800)",
+            ),
+            ArgSpec(
+                dest="session",
+                flags=("--session",),
+                kind="bool",
+                action="store_true",
+                default=False,
+                help="open a durable multi-turn session journal bound to this lease generation",
             ),
             ArgSpec(
                 dest="workload",
@@ -534,7 +542,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
         mutating=True,
         uses_lock=True,
         evidence_class="control",
-        exit_codes=("0", "2", "4"),
+        exit_codes=("0", "2", "4", "20"),
         args=(
             ArgSpec(
                 dest="force",
@@ -566,7 +574,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
         mutating=True,
         uses_lock=True,
         evidence_class="control",
-        exit_codes=("0", "2", "4"),
+        exit_codes=("0", "2", "4", "20"),
         args=(
             ArgSpec(
                 dest="reason",
@@ -598,7 +606,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
         uses_lock=True,
         passthrough_delimiter=True,
         evidence_class="control",
-        exit_codes=("0", "1", "2", "3", "4"),
+        exit_codes=("0", "1", "2", "3", "4", "20"),
         args=(
             ArgSpec(
                 dest="ttl",

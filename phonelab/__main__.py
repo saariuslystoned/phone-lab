@@ -30,6 +30,8 @@ from .driving import (
     tap_xy,
 )
 from .faults import handle_faults_cli, register_faults_cli
+from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_RESTORE, OwnerHandoff
+from .journal import list_unresolved_journals
 from .lock import (
     LockError,
     acquire_lock,
@@ -436,14 +438,27 @@ def _handle_devices(args: argparse.Namespace) -> int:
         records = match_device(records, args.device)
 
     public_list = [r.to_public_dict() for r in records]
-    if show_pool:
-        lock_dir = getattr(args, "lock_dir", None)
-        for rec, item in zip(records, public_list):
-            st = lock_status(rec.lock_key or rec.codename or rec.tag, lock_dir=lock_dir)
+    lock_dir = getattr(args, "lock_dir", None)
+    for rec, item in zip(records, public_list):
+        rec_key = rec.lock_key or rec.codename or rec.tag
+        unresolved = list_unresolved_journals(lock_dir, rec_key)
+        has_unresolved = bool(unresolved)
+        wait_restore = any(j.get("status") == "wait_restore" for j in unresolved)
+        if show_pool:
+            st = lock_status(rec_key, lock_dir=lock_dir)
             item["locked"] = st["locked"]
             item["quarantined"] = st["quarantined"]
             item["lock_owner"] = st["lock"].get("owner") if st["locked"] and st["lock"] else None
             item["workload"] = st["lock"].get("workload") if st["locked"] and st["lock"] else None
+            item["unresolved_journal"] = has_unresolved
+            item["unresolved_journals"] = unresolved
+            item["wait_restore"] = wait_restore
+            item["handoff_code"] = WAIT_RESTORE if wait_restore else None
+        elif has_unresolved:
+            item["unresolved_journal"] = True
+            item["unresolved_journals"] = unresolved
+            item["wait_restore"] = wait_restore
+            item["handoff_code"] = WAIT_RESTORE if wait_restore else None
 
     if args.json:
         _emit_json({"ok": True, "count": len(public_list), "devices": public_list})
@@ -457,12 +472,20 @@ def _handle_devices(args: argparse.Namespace) -> int:
             online_s = " offline" if not item.get("online", True) else ""
             lock_s = ""
             if show_pool:
-                if item.get("quarantined"):
+                if item.get("wait_restore"):
+                    lock_s = " [WAIT_RESTORE]"
+                elif item.get("unresolved_journal"):
+                    lock_s = " [unresolved_journal]"
+                elif item.get("quarantined"):
                     lock_s = " [quarantined]"
                 elif item.get("locked"):
                     lock_s = f" [locked:{item.get('lock_owner') or '?'}]"
                 else:
                     lock_s = " [free]"
+            elif item.get("wait_restore"):
+                lock_s = " [WAIT_RESTORE]"
+            elif item.get("unresolved_journal"):
+                lock_s = " [unresolved_journal]"
             print(
                 f"{item['tag']}  {item['model']} ({item['kind']}, {','.join(item['transports'])})"
                 f"{codename}{mode_s}{host_s}{online_s}{lock_s} id={item['hardware_id']}"
@@ -496,6 +519,20 @@ def _handle_connect(args: argparse.Namespace) -> int:
         for step in results:
             print(step.get("message", "ok"))
     return 0
+
+
+def _emit_handoff(
+    args: argparse.Namespace,
+    exc: OwnerHandoff,
+    *,
+    adb: Adb | None = None,
+    command: str | None = None,
+) -> int:
+    if getattr(args, "json", False):
+        _emit_json(exc.to_payload(command=command), adb)
+    else:
+        print(exc.format_text(), file=sys.stderr)
+    return OWNER_HANDOFF_EXIT_CODE
 
 
 def _emit_lock_error(args: argparse.Namespace, exc: LockError, adb: Adb | None = None) -> int:
@@ -566,10 +603,16 @@ def _handle_lock(args: argparse.Namespace) -> int:
                     if res["quarantined"] and res.get("quarantine_reason")
                     else (f" owner={res['lock'].get('owner')}" if res["locked"] and res["lock"] else "")
                 )
-                print(f"{res['device']}: {state}{detail}")
+                journal_note = ""
+                if res.get("wait_restore"):
+                    journal_note = f" [WAIT_RESTORE journals={len(res.get('unresolved_journals') or [])}]"
+                elif res.get("unresolved_journal"):
+                    journal_note = f" [unresolved_journal count={len(res.get('unresolved_journals') or [])}]"
+                print(f"{res['device']}: {state}{detail}{journal_note}")
             return 0
         if args.lock_command == "acquire":
             eff_owner = owner or f"phonelab-{os.getpid()}"
+            is_session = bool(getattr(args, "session", False))
             lock_info = acquire_lock(
                 key,
                 owner=eff_owner,
@@ -582,12 +625,16 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 pool_host=pool_host or None,
                 process_start_token=getattr(args, "process_start_token", None),
                 workload=getattr(args, "workload", None),
+                session=is_session,
+                adb=adb,
+                pool_config=pool_config,
             )
             safe_info = _strip_lock_secret_fields(lock_info)
             if args.json:
                 _emit_json({"ok": True, "lock": safe_info}, adb)
             else:
-                print(f"{safe_info['device']}: acquired by {safe_info['owner']} until {safe_info['expires_at']}")
+                sess_note = f" session_journal={safe_info['session_journal_id']}" if safe_info.get("session_journal_id") else ""
+                print(f"{safe_info['device']}: acquired by {safe_info['owner']} until {safe_info['expires_at']}{sess_note}")
             return 0
         if args.lock_command == "renew":
             lock_info = renew_lock(
@@ -605,7 +652,7 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 print(f"{safe_info['device']}: renewed for {safe_info['owner']} until {safe_info['expires_at']}")
             return 0
         if args.lock_command == "release":
-            res = release_lock(key, owner=owner, lock_dir=lock_dir, force=args.force)
+            res = release_lock(key, owner=owner, lock_dir=lock_dir, force=args.force, adb=adb)
             if args.json:
                 _emit_json({"ok": True, **res}, adb)
             else:
@@ -619,6 +666,7 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 reason=args.reason,
                 lock_dir=lock_dir,
                 adb=adb,
+                pool_config=pool_config,
             )
             if args.json:
                 _emit_json({"ok": True, **res}, adb)
@@ -655,10 +703,22 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 pool_config=pool_config,
                 device_selector=args.device or args.model,
                 device_serial=args.serial or (adb.serial if adb is not None else None),
+                adb=adb,
             )
             if args.json:
                 _emit_json(res, adb)
+            elif res.get("handoff"):
+                ho = res["handoff"]
+                print(
+                    f"handoff: {ho.get('handoff_code')} (exit {OWNER_HANDOFF_EXIT_CODE})\n"
+                    f"device: {ho.get('device')}\n"
+                    f"reason: {ho.get('explanation')}\n"
+                    f"resume: {ho.get('resume_instruction')}",
+                    file=sys.stderr,
+                )
             return int(res["exit_code"])
+    except OwnerHandoff as exc:
+        return _emit_handoff(args, exc, adb=adb, command=f"lock {args.lock_command}")
     except LockError as exc:
         return _emit_lock_error(args, exc, adb=adb)
     return 2
@@ -796,6 +856,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             ):
                 rc = handler(args, adb, device_dir)
                 return rc if rc is not None else 2
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command=args.command)
         except LockError as exc:
             return _emit_lock_error(args, exc, adb=adb)
     staging_rc = handle_staging_cli(args, adb, device_dir)
@@ -821,6 +883,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 res = tap_xy(adb, x, y, logical_id=int(target_disp.logical_id))
                 print(adb.redact(json.dumps(res, indent=2)))
                 return 0
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command="tap")
         except LockError as exc:
             return _emit_lock_error(args, exc, adb=adb)
         except (DriveError, ValueError, AdbError) as exc:
@@ -877,6 +941,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                     code, result = run_tap(adb, dumper, args, pkgs)
             print(adb.redact(json.dumps(result, indent=2)))
             return code
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command=args.command)
         except LockError as exc:
             return _emit_lock_error(args, exc, adb=adb)
         except (TreeError, AdbError) as exc:
@@ -922,6 +988,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                     return rc
                 return run_demo(adb, CuaDriver(adb, Path(args.driver)), registry,
                                 args.duration, args.tap_every, not args.no_taps)
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command="cua demo")
         except LockError as exc:
             return _emit_lock_error(args, exc, adb=adb)
     if args.command == "trail":
@@ -1019,6 +1087,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                         cua_density=args.cua_density,
                         apps=getattr(args, "app", []),
                     )
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command=f"trail {args.trail_command}")
         except LockError as exc:
             return _emit_lock_error(args, exc, adb=adb)
         except Exception as exc:

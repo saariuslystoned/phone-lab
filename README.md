@@ -115,6 +115,7 @@ not refused. See [plans/shared-machine-instances.md](plans/shared-machine-instan
 
 - [docs/adr-001-tech-stack.md](docs/adr-001-tech-stack.md) — the stack decision
 - [docs/feature-map.md](docs/feature-map.md) — features, modules, tests, proof, status
+- [docs/session-journals.md](docs/session-journals.md) — durable session journals, personal-role recovery, and exit-20 owner handoffs
 - [plans/roadmap.md](plans/roadmap.md) — slices 1–5
 - [skills/phone-lab-verify/SKILL.md](skills/phone-lab-verify/SKILL.md) — the verification loop
 - [skills/phone-lab-journey/SKILL.md](skills/phone-lab-journey/SKILL.md) — plain-English journey → trail once → replays with no LLM
