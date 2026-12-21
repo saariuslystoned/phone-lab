@@ -1,0 +1,142 @@
+{
+  "schema": "phonelab.skill-routing-corpus.v1",
+  "status": "frozen_pending_runs",
+  "description": "Frozen 20-prompt synthetic behavioral routing corpus (12 positive, 8 negative). Dual-harness activation runs execute before PR-B merge.",
+  "thresholds": {
+    "min_harnesses": 2,
+    "positive_count": 12,
+    "negative_count": 8,
+    "min_positive_activations": 11,
+    "max_negative_activations": 0
+  },
+  "harnesses_pending": [
+    "Antigravity",
+    "Codex",
+    "Claude Code",
+    "Cursor",
+    "Pi",
+    "OpenClaw"
+  ],
+  "prompts": [
+    {
+      "id": "pos-01",
+      "expected_activate": true,
+      "category": "implicit_lab_capture",
+      "prompt": "Take a non-black screenshot of the active display on our attached test phone and save the PNG metadata."
+    },
+    {
+      "id": "pos-02",
+      "expected_activate": true,
+      "category": "implicit_multi_display",
+      "prompt": "Check which displays are active on the connected foldable lab device after folding it shut."
+    },
+    {
+      "id": "pos-03",
+      "expected_activate": true,
+      "category": "implicit_ui_driving",
+      "prompt": "Dump the accessibility tree on display 0 of the attached test phone, number the tap targets, and tap target #2 safely."
+    },
+    {
+      "id": "pos-04",
+      "expected_activate": true,
+      "category": "implicit_trail_replay",
+      "prompt": "Replay our saved UI trail JSON against com.example.app on the lab device and inspect the step results."
+    },
+    {
+      "id": "pos-05",
+      "expected_activate": true,
+      "category": "explicit_cli_question",
+      "prompt": "Which phone-lab CLI flags check whether a device lock is stale or quarantined without modifying the lock?"
+    },
+    {
+      "id": "pos-06",
+      "expected_activate": true,
+      "category": "recovery_lock_reconcile",
+      "prompt": "A previous run crashed while holding the lease on lab-alpha. Reconcile the lock safely and verify journal recovery."
+    },
+    {
+      "id": "pos-07",
+      "expected_activate": true,
+      "category": "handoff_exit_20",
+      "prompt": "The device command exited 20 with WAIT_RSA. What should I tell the owner and how many times may I retry?"
+    },
+    {
+      "id": "pos-08",
+      "expected_activate": true,
+      "category": "non_root_evidence",
+      "prompt": "Verify whether libdriver.so is loaded for com.example.app on a non-root phone without using su or overclaiming active_renderer."
+    },
+    {
+      "id": "pos-09",
+      "expected_activate": true,
+      "category": "paired_benchmark",
+      "prompt": "Plan and evaluate a counterbalanced ABBA/BAAB benchmark comparing variant A and variant B on lab-alpha with a session receipt."
+    },
+    {
+      "id": "pos-10",
+      "expected_activate": true,
+      "category": "pre_adb_guard",
+      "prompt": "I am about to run adb shell input tap 500 500 on a connected lab device. Is there a safer way?"
+    },
+    {
+      "id": "pos-11",
+      "expected_activate": true,
+      "category": "mixed_dev_and_device",
+      "prompt": "Build the debug APK for com.example.app, launch it on the attached lab device, and capture a verification screenshot."
+    },
+    {
+      "id": "pos-12",
+      "expected_activate": true,
+      "category": "session_journal_ttl",
+      "prompt": "Start a multi-turn persistent session lease for lab-alpha with a session journal so brightness changes restore cleanly."
+    },
+    {
+      "id": "neg-01",
+      "expected_activate": false,
+      "category": "compose_only",
+      "prompt": "Update this Jetpack Compose Card composable to use tonal surface elevation and 16.dp padding."
+    },
+    {
+      "id": "neg-02",
+      "expected_activate": false,
+      "category": "android_layout_edit",
+      "prompt": "Fix the ConstraintLayout constraint chain in activity_settings.xml so the footer button stays pinned to the bottom."
+    },
+    {
+      "id": "neg-03",
+      "expected_activate": false,
+      "category": "jvm_unit_test",
+      "prompt": "Run the JVM-only Gradle unit tests for the billing calculator module and fix any failing assertions."
+    },
+    {
+      "id": "neg-04",
+      "expected_activate": false,
+      "category": "build_only",
+      "prompt": "Configure ProGuard/R8 keep rules in build.gradle.kts so the release build shrinks unused DTO classes."
+    },
+    {
+      "id": "neg-05",
+      "expected_activate": false,
+      "category": "ordinary_source_refactor",
+      "prompt": "Refactor ViewModel state flows in Kotlin to use StateFlow.update instead of direct value assignment."
+    },
+    {
+      "id": "neg-06",
+      "expected_activate": false,
+      "category": "unrelated_backend",
+      "prompt": "Write a SQL index migration for the Postgres orders table to speed up lookups by customer_id and created_at."
+    },
+    {
+      "id": "neg-07",
+      "expected_activate": false,
+      "category": "compose_preview_no_device",
+      "prompt": "Add a dark-mode @Preview annotation to LoginScreen.kt with sample error text."
+    },
+    {
+      "id": "neg-08",
+      "expected_activate": false,
+      "category": "docs_only_android",
+      "prompt": "Draft release notes summarizing the Kotlin coroutines dependency bump and accessibility string updates."
+    }
+  ]
+}

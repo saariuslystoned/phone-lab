@@ -19,6 +19,10 @@ jobs:
           python-version: "3.12"
       - name: Run clean-room hygiene check (stdlib-only)
         run: python3 tools/check_cleanroom.py
+      - name: Verify generated agent guide and canonical skill (non-mutating)
+        run: python3 tools/gen_agent_guide.py --check
+      - name: Run canonical skill validator (stdlib-only, non-mutating)
+        run: python3 tools/check_skill.py
       - name: Install Pillow and package
         run: python3 -m pip install --upgrade pip "Pillow>=10.0" -e .
       - name: Run offline unit tests

@@ -1,5 +1,6 @@
 # Reference ABBA/BAAB Benchmark Recipe & Session Receipts
 
+<!-- BEGIN:SKILL_EVIDENCE_BENCHMARKS -->
 `phone-lab` uses existing `bench`, `vitals`, and `faults` handlers together with [`phonelab/receipts.py`](../phonelab/receipts.py) to produce reproducible, thermal-gated comparisons and versioned session receipts.
 
 ## Session Receipts (`phonelab.session-receipt.v1`)
@@ -63,6 +64,7 @@ Run paired comparisons using seeded `ABBA` / `BAAB` blocks so thermal drift, bat
 - **Explicit exclusions**: Failed gates, missing metrics, invalid patterns/variants, and incomplete pairs are recorded in `exclusions` with concrete reasons—never dropped silently.
 - **Paired block deltas**: For each complete valid block, `delta_b_minus_a = mean(B_in_block) - mean(A_in_block)`.
 - **Insufficient-data guard**: When fewer than `2` valid paired blocks remain, `evaluate_abba_blocks` returns `status: "insufficient_data"`, `confidence_available: false`, and `summary: null`. Never infer confidence or declare a winner from a single block.
+<!-- END:SKILL_EVIDENCE_BENCHMARKS -->
 
 ## Related Contracts
 

@@ -74,6 +74,12 @@ screenshot-fixture mode (no Gateway, no personal data); packet
 | treedump clears the UiAutomation node cache before every tree read | `tools/treedump/.../Main.java` `handleTree` | none (device behaviour) | `runs/phone-lab-runs/openclaw-pr-proof-20260929/events.jsonl` `stale-tree`: old jar missed a reopened drawer that `uiautomator dump` saw; new jar sees it | proven |
 | `TreeDumper.tree()` restart pushes the jar and retries the connect | `phonelab/tree.py` | `tests/test_tree.py::test_restart_without_start_pushes_the_jar` | `runs/phone-lab-runs/openclaw-pr-proof-20260929/events.jsonl` `no-push-on-restart`, `foreign-uiautomator` | proven |
 
+## Canonical agent skill
+
+| Feature | Modules / docs | Automated tests | Proof | Status |
+|---|---|---|---|---|
+| Canonical progressive-disclosure skill ([`skills/phone-lab/SKILL.md`](../skills/phone-lab/SKILL.md)), four generated references (`commands.md`, `workflows.md`, `sessions-handoffs.md`, `evidence-benchmarks.md`), byte-identical safety contract in `SKILL.md` and `AGENTS.md`, and standalone install guide ([`docs/skill-install.md`](skill-install.md)) | `tools/gen_agent_guide.py`, `tools/check_skill.py`, [`workflow-recipes.md`](workflow-recipes.md), [`session-journals.md`](session-journals.md), [`benchmark-recipe.md`](benchmark-recipe.md) | `tests/test_check_skill.py`, `tests/test_d7_tools.py` | — (2-harness behavioral routing run pending pre-merge) | implemented |
+
 ## Retired skills
 
 Removed from `main` after pre-prune commit

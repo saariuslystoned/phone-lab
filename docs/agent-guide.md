@@ -4,9 +4,10 @@
 
 This reference is generated directly from [`phonelab/registry.py`](../phonelab/registry.py)
 (schema `phonelab.cli-schema.v1`, result envelope `phonelab.result.v1`, invocation metrics `phonelab.invocation.v1`).
-Regenerate with `python3 tools/gen_agent_guide.py` and check parity with `python3 tools/gen_agent_guide.py --check`.
+Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **46** commands (**16** typed, **30** compat).
+Describe fingerprint (SHA-256): `e076a9707cd65394be0e9e7022d82c8765d307d2e4e9cfd25f10b0b037d245c5`.
 
 ## Safety Boundaries
 
@@ -295,5 +296,6 @@ dump element tree with refs as JSON.
 - [`workflow-recipes.md`](workflow-recipes.md) — copy-paste workflows for locking, captures, UI driving, evidence, and recovery
 - [`session-journals.md`](session-journals.md) — durable session journals, personal-role recovery, and exit-20 handoffs
 - [`benchmark-recipe.md`](benchmark-recipe.md) — ABBA/BAAB thermal-gated benchmarks and session receipts
+- [`skill-install.md`](skill-install.md) — standalone skill installation and trusted runtime provisioning
 - [`provisioning.md`](provisioning.md) — pool roles, guarded fastboot, and lab-only boundaries
 - [`extension-boundary.md`](extension-boundary.md) — schema-only extension boundary for external parsers

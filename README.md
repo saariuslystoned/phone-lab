@@ -113,6 +113,10 @@ sessions and freezes of different phones never mix. A second viewer for
 the same device is reported in the banner and in `/api/state.viewers`,
 not refused. See [plans/shared-machine-instances.md](plans/shared-machine-instances.md).
 
+- [skills/phone-lab/SKILL.md](skills/phone-lab/SKILL.md) — canonical progressive-disclosure agent skill
+- [docs/skill-install.md](docs/skill-install.md) — standalone skill installation and trusted runtime provisioning
+- [docs/workflow-recipes.md](docs/workflow-recipes.md) — authoritative workflow recipes and safety contract
+- [docs/benchmark-recipe.md](docs/benchmark-recipe.md) — ABBA/BAAB paired benchmarks and session receipts
 - [docs/adr-001-tech-stack.md](docs/adr-001-tech-stack.md) — the stack decision
 - [docs/feature-map.md](docs/feature-map.md) — features, modules, tests, proof, status
 - [docs/session-journals.md](docs/session-journals.md) — durable session journals, personal-role recovery, and exit-20 owner handoffs
