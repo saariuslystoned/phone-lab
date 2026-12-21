@@ -42,6 +42,20 @@ from .lock import (
 )
 from .provisioning import handle_provisioning_cli, register_provisioning_cli
 from .record import handle_record_cli, register_record_cli
+from .registry import (
+    EXIT_CODES,
+    TYPED_SPECS_BY_PATH,
+    CliDiagnostic,
+    CliParseError,
+    RegistryArgumentParser,
+    build_describe_payload,
+    build_registry,
+    build_result_envelope,
+    has_json_flag_before_delimiter,
+    parse_cli,
+    record_invocation,
+    register_typed_command,
+)
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
 from .staging import handle_staging_cli, register_staging_cli
@@ -155,8 +169,7 @@ def _emit_json(payload: dict, adb: Adb | None = None) -> None:
 def _emit_error(args: argparse.Namespace, message: str, *, code: int, adb: Adb | None = None, **extra: object) -> int:
     safe = adb.redact(message) if adb is not None else redact_text(message)
     if getattr(args, "json", False):
-        payload: dict[str, object] = {"ok": False, "error": safe, "exit_code": code}
-        payload.update(extra)
+        payload = build_result_envelope(ok=False, exit_code=code, error=safe, **extra)
         _emit_json(payload, adb)
     else:
         print(f"error: {safe}", file=sys.stderr)
@@ -242,8 +255,22 @@ def run_tap(adb, dumper, args, packages: tuple[str, ...]) -> tuple[int, dict]:
     return 0, {"ok": True, **base, **found, "timings_ms": {"tree": tree_ms, "tap": tap_ms, "total": _ms(t0)}}
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="phonelab", description="phone-lab: watch and drive Android displays.")
+def _exit_codes_epilog() -> str:
+    lines = ["exit codes:"]
+    for code, desc in EXIT_CODES.items():
+        lines.append(f"  {code:>2}  {desc}")
+    return "\n".join(lines)
+
+
+def build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
+    parser = RegistryArgumentParser(
+        prog="phonelab",
+        description="phone-lab: watch and drive Android displays.",
+        epilog=_exit_codes_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        raise_on_error=raise_on_error,
+    )
+    parser.add_argument("--describe", action="store_true", help="emit authoritative JSON CLI schema and exit")
     sub = parser.add_subparsers(dest="command", required=True)
     register_provisioning_cli(sub)
     device = argparse.ArgumentParser(add_help=False)
@@ -259,14 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     device.add_argument("--lock-dir", help="override cooperative device lock directory")
     device.add_argument("--no-lock", action="store_true", help="skip cooperative device lock and busy-process guard")
 
-    devs = sub.add_parser("devices", help="list attached devices (ADB, fastboot, and configured SSH pool)",
-                          parents=[device])
-    devs.add_argument("--pool", action="store_true",
-                      help="include lock/quarantine state per device for pool scheduling")
-    devs.add_argument("--adb-only", action="store_true",
-                      help="only query ADB (skip fastboot and configured SSH pool entries)")
-    devs.add_argument("--pool-config", help="override pool config path (default ~/.config/phonelab/pool.json)")
-    devs.add_argument("--host", help="override host tag attached to listed pool entries")
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("devices",)], parents=[device])
 
     conn = sub.add_parser("connect", help="enable ADB over TCP/IP, pair, or connect wirelessly", parents=[device])
     conn.add_argument("target", nargs="?", help="wireless target host:port or TLS service name")
@@ -276,46 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     lck = sub.add_parser("lock", help="manage cooperative device locks", parents=[])
     lck_sub = lck.add_subparsers(dest="lock_command", required=True)
-    lck_status = lck_sub.add_parser("status", help="show lock and quarantine state", parents=[device])
-    lck_status.add_argument("--device-key", help="explicit lock key (skip device resolution)")
-    lck_status.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
+    for lock_sub_name in ("status", "acquire", "renew", "release", "reconcile"):
+        register_typed_command(lck_sub, TYPED_SPECS_BY_PATH[("lock", lock_sub_name)], parents=[device])
 
-    lck_acq = lck_sub.add_parser("acquire", help="acquire a cooperative device lock", parents=[device])
-    lck_acq.add_argument("--ttl", type=float, default=1800.0, help="lock TTL in seconds (default 1800)")
-    lck_acq.add_argument("--workload", help="optional workload domain (e.g. gpu, edgetpu, freesched)")
-    lck_acq.add_argument("--pid", type=int, help="holder PID to monitor on this host (new locks default to parent PID)")
-    lck_acq.add_argument("--process-start-token", help="optional holder process start token")
-    lck_acq.add_argument("--force", action="store_true", help="override an existing live lock")
-    lck_acq.add_argument("--device-key", help="explicit lock key (skip device resolution)")
-    lck_acq.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
-
-    lck_ren = lck_sub.add_parser("renew", help="renew an existing cooperative device lock", parents=[device])
-    lck_ren.add_argument("--ttl", type=float, default=1800.0, help="new TTL in seconds (default 1800)")
-    lck_ren.add_argument("--workload", help="optional updated workload label")
-    lck_ren.add_argument("--device-key", help="explicit lock key (skip device resolution)")
-    lck_ren.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
-
-    lck_rel = lck_sub.add_parser("release", help="release a cooperative device lock", parents=[device])
-    lck_rel.add_argument("--force", action="store_true", help="release even if owned by another owner")
-    lck_rel.add_argument("--device-key", help="explicit lock key (skip device resolution)")
-    lck_rel.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
-
-    lck_rec = lck_sub.add_parser(
-        "reconcile",
-        help="reconcile stale holder / dirty-device state and clear quarantine",
-        parents=[device],
-    )
-    lck_rec.add_argument("--reason", required=True, help="reconciliation verification note")
-    lck_rec.add_argument("--device-key", help="explicit lock key (skip device resolution)")
-    lck_rec.add_argument("--pool-config", help="override pool config path for fastboot/SSH alias lookup")
-
-    sub.add_parser("inventory", help="print every display as JSON", parents=[device])
-
-    tree = sub.add_parser("tree", help="dump element tree with refs as JSON", parents=[device])
-    tree.add_argument("logical_id", type=int, help="logical display id")
-    tree.add_argument("--treedump-jar", help="path to treedump.jar (or set PHONELAB_TREEDUMP_JAR)")
-    tree.add_argument("--app", action="append", default=[], help="additional package name for text/act")
-    _add_fallback_flags(tree)
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("inventory",)], parents=[device])
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("tree",)], parents=[device])
 
     mk = sub.add_parser("marks", help="number the tap targets of a display; write an overlay PNG, print JSON",
                         parents=[device])
@@ -330,19 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("--device-tag", help="override the device tag (derived from model by default)")
     _add_fallback_flags(mk)
 
-    tp = sub.add_parser("tap", help="tap a mark ('#N'), ref, or --xy/--pct coordinates with `input -d`", parents=[device])
-    tp.add_argument("logical_id", nargs="?", type=int, help="logical display id (optional with --xy/--pct)")
-    tp.add_argument("target", nargs="?", help="'#N' (mark number) or a ref")
-    tp.add_argument("--xy", help="pixel coordinates X,Y (bypasses accessibility tree)")
-    tp.add_argument("--pct", help="normalized coordinates FX,FY in [0.0, 1.0] (bypasses accessibility tree)")
-    tp.add_argument("--display", help="display selector for --xy/--pct ('active', 'cover', 'inner', 'agent', or logical id)")
-    tp.add_argument("--expect-ref", help="refuse unless the target resolves to this ref (stale-overlay guard)")
-    tp.add_argument("--include-system", action="store_true",
-                    help="number system windows too (must match the `marks` call)")
-    tp.add_argument("--treedump-jar", help="path to treedump.jar (or set PHONELAB_TREEDUMP_JAR)")
-    tp.add_argument("--app", action="append", default=[],
-                    help="additional package that may be tapped (default: the two Cua apps only)")
-    _add_fallback_flags(tp)
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("tap",)], parents=[device])
 
     register_capture_cli(sub, device)
     register_record_cli(sub, device)
@@ -625,7 +598,54 @@ def _handle_lock(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    t0 = time.monotonic()
+    operation = "unknown"
+    evidence_class = "meta"
+    rc: int | None = None
+    parser = build_parser(raise_on_error=True)
+    registry = build_registry(parser)
+    try:
+        try:
+            args, _flags, cmd_path = parse_cli(parser, raw_argv)
+        except CliParseError as exc:
+            diag = exc.diagnostic or CliDiagnostic(error=str(exc), reason="usage_error", retryable=False)
+            operation = "unknown"
+            evidence_class = "meta"
+            rc = diag.exit_code
+            if has_json_flag_before_delimiter(raw_argv):
+                _emit_json(diag.to_envelope())
+            else:
+                print(diag.format_text(), file=sys.stderr)
+            return rc
+
+        if cmd_path == ("describe",):
+            operation = "describe"
+            evidence_class = "meta"
+            _emit_json(build_describe_payload(parser))
+            rc = 0
+            return rc
+
+        assert args is not None
+        spec = registry.get(cmd_path)
+        if spec is not None:
+            operation = spec.name
+            evidence_class = spec.evidence_class
+
+        rc = _dispatch(args)
+        return rc
+    finally:
+        if rc is not None:
+            record_invocation(
+                operation=operation,
+                exit_code=rc,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                lease_wait_ms=0,
+                evidence_class=evidence_class,
+            )
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.command in ("fastboot", "provision-android", "patch-init-boot"):
         try:
             receipt = handle_provisioning_cli(args)
