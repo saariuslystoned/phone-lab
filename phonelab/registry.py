@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import difflib
 import json
 import os
@@ -53,7 +54,9 @@ _GLOBAL_CANONICAL_FLAG: dict[str, str] = {
 }
 _SELECTOR_DESTS = ("serial", "device", "model")
 
-_ALLOWED_OUTCOMES = frozenset({"ok", "error", "usage_error", "refused", "contention", "handoff"})
+_ALLOWED_OUTCOMES = frozenset(
+    {"ok", "error", "usage_error", "refused", "contention", "handoff", "maps_denied"}
+)
 _ALLOWED_EVIDENCE_CLASSES = frozenset(
     {"control", "observation", "interaction", "verification", "host_only", "meta"}
 )
@@ -1728,6 +1731,63 @@ def parse_cli(
 # ---------------------------------------------------------------------------
 # D17: Sanitized local invocation telemetry
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _InvocationContext:
+    lease_wait_ms: int = 0
+    outcome: str | None = None
+    evidence_class: str | None = None
+
+
+_INVOCATION_CTX: contextvars.ContextVar[_InvocationContext | None] = contextvars.ContextVar(
+    "phonelab_invocation_ctx",
+    default=None,
+)
+
+
+def begin_invocation_context() -> contextvars.Token[_InvocationContext | None]:
+    """Start a scoped invocation metrics context for the current `main()` call."""
+    return _INVOCATION_CTX.set(_InvocationContext())
+
+
+def end_invocation_context(
+    token: contextvars.Token[_InvocationContext | None],
+) -> tuple[int, str | None, str | None]:
+    """Restore previous invocation metrics context and return `(lease_wait_ms, outcome, evidence_class)`."""
+    ctx = _INVOCATION_CTX.get()
+    _INVOCATION_CTX.reset(token)
+    if ctx is None:
+        return 0, None, None
+    return max(0, int(ctx.lease_wait_ms)), ctx.outcome, ctx.evidence_class
+
+
+def note_lease_wait_ms(wait_ms: int) -> None:
+    """Accumulate real lease wait latency (ms) on the active invocation context, if any."""
+    ctx = _INVOCATION_CTX.get()
+    if ctx is None:
+        return
+    ms = max(0, int(wait_ms))
+    if ms > 0:
+        ctx.lease_wait_ms += ms
+
+
+def note_invocation_outcome(outcome: str) -> None:
+    """Override the active invocation's telemetry outcome with an allowlisted label."""
+    ctx = _INVOCATION_CTX.get()
+    if ctx is None:
+        return
+    if outcome in _ALLOWED_OUTCOMES:
+        ctx.outcome = outcome
+
+
+def note_invocation_evidence_class(evidence_class: str) -> None:
+    """Override the active invocation's telemetry evidence_class with an allowlisted label."""
+    ctx = _INVOCATION_CTX.get()
+    if ctx is None:
+        return
+    if evidence_class in _ALLOWED_EVIDENCE_CLASSES:
+        ctx.evidence_class = evidence_class
 
 
 def _outcome_for_exit(exit_code: int) -> str:

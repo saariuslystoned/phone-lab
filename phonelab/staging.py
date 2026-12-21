@@ -783,12 +783,21 @@ def handle_staging_cli(args: argparse.Namespace, adb: Adb, device_dir: Path | No
         else:
             res = verify_installed_apk(adb, args.package, expected_sha256=args.expected_sha256)
         print(adb.redact(json.dumps(res, indent=2)))
-        if cmd == "check-maps" and "exit_code" in res:
-            return int(res["exit_code"])
+        if cmd == "check-maps":
+            if res.get("verdict") == "unavailable" and res.get("source") == "denied":
+                from .registry import note_invocation_outcome
+
+                note_invocation_outcome("maps_denied")
+            if "exit_code" in res:
+                return int(res["exit_code"])
         return 0 if res["ok"] else 1
     except (StagingError, AdbError, OSError) as exc:
         err_msg = adb.redact(str(exc))
         code = getattr(exc, "code", None)
+        if cmd == "check-maps" and code == "MAPS_ACCESS_DENIED":
+            from .registry import note_invocation_outcome
+
+            note_invocation_outcome("maps_denied")
         if getattr(args, "json", False):
             payload: dict[str, Any] = {"ok": False, "error": err_msg}
             if code:

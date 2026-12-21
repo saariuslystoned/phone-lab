@@ -51,9 +51,11 @@ from .registry import (
     CliDiagnostic,
     CliParseError,
     RegistryArgumentParser,
+    begin_invocation_context,
     build_describe_payload,
     build_registry,
     build_result_envelope,
+    end_invocation_context,
     has_json_flag_before_delimiter,
     parse_cli,
     record_invocation,
@@ -732,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     rc: int | None = None
     parser = build_parser(raise_on_error=True)
     registry = build_registry(parser)
+    inv_token = begin_invocation_context()
     try:
         try:
             args, _flags, cmd_path = parse_cli(parser, raw_argv)
@@ -762,13 +765,15 @@ def main(argv: list[str] | None = None) -> int:
         rc = _dispatch(args)
         return rc
     finally:
+        inv_lease_wait_ms, inv_outcome, inv_evidence_class = end_invocation_context(inv_token)
         if rc is not None:
             record_invocation(
                 operation=operation,
                 exit_code=rc,
                 duration_ms=int((time.monotonic() - t0) * 1000),
-                lease_wait_ms=0,
-                evidence_class=evidence_class,
+                lease_wait_ms=inv_lease_wait_ms,
+                evidence_class=inv_evidence_class or evidence_class,
+                outcome=inv_outcome,
             )
 
 

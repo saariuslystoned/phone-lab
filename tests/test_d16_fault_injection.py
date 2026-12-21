@@ -158,12 +158,32 @@ class D16FaultInjection100TrialsTests(unittest.TestCase):
             else:
                 cancel_evt = threading.Event()
                 if scenario == "interrupt_signal":
-                    timer = threading.Timer(0.06, cancel_evt.set)
-                    timer.start()
+                    ready_file = Path(tmp) / f"ready-{trial_idx}"
+                    stop_wait = threading.Event()
+
+                    def _cancel_when_child_ready() -> None:
+                        deadline = time.monotonic() + 5.0
+                        while not stop_wait.is_set() and time.monotonic() < deadline:
+                            if ready_file.exists():
+                                cancel_evt.set()
+                                return
+                            stop_wait.wait(timeout=0.01)
+
+                    waiter = threading.Thread(
+                        target=_cancel_when_child_ready,
+                        name=f"d16-cancel-{trial_idx}",
+                        daemon=True,
+                    )
+                    waiter.start()
+                    child_code = (
+                        "import pathlib, time; "
+                        f"pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8'); "
+                        "time.sleep(5)"
+                    )
                     try:
                         res = run_under_lock(
                             device_key,
-                            [sys.executable, "-c", "import time; time.sleep(5)"],
+                            [sys.executable, "-c", child_code],
                             owner=owner,
                             lock_dir=lock_dir,
                             adb=adb,
@@ -171,7 +191,8 @@ class D16FaultInjection100TrialsTests(unittest.TestCase):
                             install_signal_handlers=False,
                         )
                     finally:
-                        timer.cancel()
+                        stop_wait.set()
+                        waiter.join(timeout=2.0)
                     self.assertTrue(res["cancelled"])
                     self.assertTrue(res["quiesced"])
                     self.assertTrue(res["journal_finalized"])

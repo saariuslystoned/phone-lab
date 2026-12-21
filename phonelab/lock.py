@@ -2250,6 +2250,7 @@ def run_under_lock(
     lease_token: str | None = None
     lease_gen: int | None = None
     lease_wait_ms = 0
+    lease_wait_recorded = False
     heartbeat_count = 0
     heartbeat_lost = threading.Event()
     hb_stop = threading.Event()
@@ -2426,6 +2427,11 @@ def run_under_lock(
 
                 if not retry_wait:
                     lease_wait_ms = max(0, int((time.monotonic() - t_wait_start) * 1000))
+                    if not lease_wait_recorded:
+                        from .registry import note_lease_wait_ms
+
+                        note_lease_wait_ms(lease_wait_ms)
+                        lease_wait_recorded = True
                     break
 
                 # Drop exec lock while waiting for persistent lease holder to release.
@@ -2557,6 +2563,12 @@ def run_under_lock(
                 quarantine_reason_out = "unresolved_workload"
         raise
     finally:
+        if not nested and not lease_wait_recorded:
+            from .registry import note_lease_wait_ms
+
+            wait_ms_final = max(0, int((time.monotonic() - t_wait_start) * 1000))
+            note_lease_wait_ms(wait_ms_final)
+            lease_wait_recorded = True
         hb_stop.set()
         if hb_thread is not None:
             hb_thread.join(timeout=2.0)
@@ -2763,11 +2775,16 @@ def device_guard(
 
     if not reuse_via_credentials:
         exec_fd = _open_nofollow_rw(exec_path)
+        t_guard_wait = time.monotonic()
         try:
             _acquire_flock_with_deadline(exec_fd, fcntl.LOCK_EX, wait_timeout_s=eff_wait)
         except BaseException:
             os.close(exec_fd)
             raise
+        finally:
+            from .registry import note_lease_wait_ms
+
+            note_lease_wait_ms(max(0, int((time.monotonic() - t_guard_wait) * 1000)))
 
     try:
         if not reuse_via_credentials:

@@ -376,6 +376,150 @@ class SanitizedInvocationMetricsTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 0)
             self.assertFalse(metrics_file.exists())
 
+    def test_real_lease_wait_ms_and_evidence_class_propagated(self):
+        import fcntl
+        import threading
+        import time
+
+        from phonelab.lock import _ensure_lock_dir, _open_nofollow_rw, _paths_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            metrics_file = Path(tmp) / "invocations.jsonl"
+            pool_cfg = Path(tmp) / "pool.json"
+            pool_cfg.write_text(
+                json.dumps(
+                    {
+                        "devices": [
+                            {
+                                "alias": "lab-wait",
+                                "lock_key": "lab-wait",
+                                "role": "lab",
+                                "serial": SYNTH_SER,
+                                "model": "Synth",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _ensure_lock_dir(lock_dir)
+            _meta, _mutex, exec_path, _q = _paths_for(lock_dir, "lab-wait")
+            fd = _open_nofollow_rw(exec_path)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def _release_later() -> None:
+                time.sleep(0.08)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+            releaser = threading.Thread(target=_release_later, daemon=True)
+            releaser.start()
+            try:
+                rc, out, err = _run_main(
+                    [
+                        "lock",
+                        "run",
+                        "--device-key",
+                        "lab-wait",
+                        "--lock-dir",
+                        str(lock_dir),
+                        "--pool-config",
+                        str(pool_cfg),
+                        "--wait-timeout",
+                        "2.0",
+                        "--json",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ],
+                    env_overrides={"PHONELAB_METRICS_PATH": str(metrics_file)},
+                )
+            finally:
+                releaser.join(timeout=2.0)
+
+            self.assertEqual(rc, 0, out + err)
+            rows = [json.loads(line) for line in metrics_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["operation"], "lock run")
+            self.assertEqual(row["outcome"], "ok")
+            self.assertEqual(row["evidence_class"], "control")
+            self.assertGreaterEqual(row["lease_wait_ms"], 50)
+            self.assertNotIn(SYNTH_SER, json.dumps(row))
+            self.assertNotIn(str(pool_cfg), json.dumps(row))
+
+    def test_maps_access_denied_recorded_separately_from_cli_errors(self):
+        from phonelab.adb import Adb
+
+        fake_adb = Adb(serial=SYNTH_SER, model="Synth Phone")
+        fake_adb.lock_key = "synth-maps"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics_file = Path(tmp) / "invocations.jsonl"
+            env = {"PHONELAB_METRICS_PATH": str(metrics_file)}
+
+            with (
+                mock.patch("phonelab.__main__._resolve_adb", return_value=fake_adb),
+                mock.patch("phonelab.staging._resolve_pid", return_value=4242),
+                mock.patch.object(fake_adb, "shell", return_value="cat: /proc/4242/maps: Permission denied"),
+            ):
+                # 1. Legacy strict check-maps -> MAPS_ACCESS_DENIED (exit 1, outcome=maps_denied, NOT error)
+                rc_legacy, out_legacy, _ = _run_main(
+                    ["check-maps", "com.example.app", "libdriver.so", "--serial", SYNTH_SER, "--json"],
+                    env_overrides=env,
+                )
+                # 2. Evidence mode strict -> unavailable/denied (exit 1, outcome=maps_denied, NOT error)
+                rc_ev_strict, _, _ = _run_main(
+                    ["check-maps", "com.example.app", "libdriver.so", "--evidence", "--serial", SYNTH_SER, "--json"],
+                    env_overrides=env,
+                )
+                # 3. Evidence mode best-effort -> unavailable/denied (exit 0, outcome=maps_denied)
+                rc_ev_be, _, _ = _run_main(
+                    [
+                        "check-maps",
+                        "com.example.app",
+                        "libdriver.so",
+                        "--evidence",
+                        "--best-effort",
+                        "--serial",
+                        SYNTH_SER,
+                        "--json",
+                    ],
+                    env_overrides=env,
+                )
+
+            # 4. Real CLI failure (invalid pid) -> outcome=error
+            with (
+                mock.patch("phonelab.__main__._resolve_adb", return_value=fake_adb),
+                mock.patch("phonelab.staging._resolve_pid", return_value=0),
+            ):
+                rc_real_err, _, _ = _run_main(
+                    ["check-maps", "com.example.app", "libdriver.so", "--serial", SYNTH_SER, "--json"],
+                    env_overrides=env,
+                )
+
+            self.assertEqual(rc_legacy, 1)
+            self.assertEqual(json.loads(out_legacy)["code"], "MAPS_ACCESS_DENIED")
+            self.assertEqual(rc_ev_strict, 1)
+            self.assertEqual(rc_ev_be, 0)
+            self.assertEqual(rc_real_err, 1)
+
+            raw_text = metrics_file.read_text(encoding="utf-8")
+            self.assertNotIn(SYNTH_SER, raw_text)
+            self.assertNotIn("com.example.app", raw_text)
+            self.assertNotIn("libdriver.so", raw_text)
+
+            rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+            self.assertEqual(len(rows), 4)
+            outcomes = [r["outcome"] for r in rows]
+            self.assertEqual(outcomes, ["maps_denied", "maps_denied", "maps_denied", "error"])
+            for r in rows:
+                self.assertEqual(r["evidence_class"], "verification")
+            self.assertEqual(sum(1 for r in rows if r["outcome"] == "error"), 1)
+            self.assertEqual(sum(1 for r in rows if r["outcome"] == "maps_denied"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
