@@ -45,7 +45,7 @@ from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
 from .staging import handle_staging_cli, register_staging_cli
-from .telemetry import handle_telemetry_cli, register_telemetry_cli
+from .telemetry import handle_telemetry_cli, handle_telemetry_host_cli, register_telemetry_cli
 from .vitals import handle_bench_cli, handle_vitals_cli, register_bench_cli, register_vitals_cli
 
 DEFAULT_RUNS_DIR = "runs/phone-lab-runs"
@@ -649,6 +649,10 @@ def main(argv: list[str] | None = None) -> int:
         return handle_ssim_cli(args)
     if args.command == "faults" and getattr(args, "faults_command", None) == "diff":
         return handle_faults_cli(None, args)
+    if args.command == "telemetry":
+        host_rc = handle_telemetry_host_cli(args)
+        if host_rc is not None:
+            return host_rc
     if args.command == "tap":
         has_coord = (args.xy is not None) or (args.pct is not None)
         if has_coord:

@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phone-lab · telemetry HUD</title>
+<style>
+  :root {
+    --bg: #121216;
+    --panel: #1c1c22;
+    --line: #2a2a33;
+    --fg: #e8e8ee;
+    --muted: #9a9aa8;
+    --blue: #5aa0ff;
+    --green: #3ddc84;
+    --amber: #f5b942;
+    --red: #ff5a5a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 10;
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 15px; margin: 0; letter-spacing: .02em; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: #252530;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .pill.ok { color: var(--green); border-color: #274a38; background: #16261e; }
+  .pill.warn { color: var(--amber); border-color: #54421d; background: #262014; }
+  .pill.bad { color: var(--red); border-color: #5a2626; background: #291616; }
+  button {
+    background: #2b2b36;
+    color: var(--fg);
+    border: 1px solid #3a3a48;
+    border-radius: 5px;
+    padding: 4px 9px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover { background: #353542; }
+  .spacer { margin-left: auto; }
+  main {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .card.wide { grid-column: 1 / -1; }
+  .card h2 {
+    margin: 0 0 8px 0;
+    font-size: 11px;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    gap: 8px;
+  }
+  .metric .label { font-size: 11px; color: var(--muted); }
+  .metric .val {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .spark { width: 100%; height: 64px; margin-top: 8px; display: block; background: #141419; border-radius: 4px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  th, td {
+    text-align: left;
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  th { color: var(--muted); font-weight: 500; }
+  .table-wrap { overflow-x: auto; }
+  .note { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  #scrubber-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--line);
+    background: #16161c;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  #scrubber { flex: 1; }
+  .empty { color: var(--muted); font-family: var(--mono); font-size: 12px; padding: 6px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>phone-lab · telemetry</h1>
+  <span id="pkg-pill" class="pill">pkg: ?</span>
+  <span id="layer-pill" class="pill">layer: ?</span>
+  <span id="icd-pill" class="pill">icd: unknown</span>
+  <span id="unc-pill" class="pill">unc: N/A</span>
+  <span class="spacer"></span>
+  <span id="count-pill" class="pill">0 pts</span>
+  <button id="toggle-live" type="button">Live: ON</button>
+  <button id="refresh-btn" type="button">Refresh</button>
+</header>
+
+<div id="scrubber-row">
+  <span id="scrub-label">t=0.0s</span>
+  <input id="scrubber" type="range" min="0" max="0" value="0">
+  <span id="scrub-iso">—</span>
+</div>
+
+<main>
+  <section class="card">
+    <h2>Presentation Cadence <span id="pres-status" class="pill">—</span></h2>
+    <div class="metrics">
+      <div class="metric"><div class="label">Present FPS</div><div class="val" id="m-fps">N/A</div></div>
+      <div class="metric"><div class="label">p50 / p95 (ms)</div><div class="val" id="m-ft">N/A</div></div>
+      <div class="metric"><div class="label">Max Δ (ms)</div><div class="val" id="m-maxd">N/A</div></div>
+      <div class="metric"><div class="label">Refresh Hz</div><div class="val" id="m-hz">N/A</div></div>
+    </div>
+    <svg id="spark-fps" class="spark" viewBox="0 0 320 64" preserveAspectRatio="none"></svg>
+    <div class="note" id="pres-note">Presentation cadence only (not GPU utilization or GPU execution time).</div>
+  </section>
+
+  <section class="card">
+    <h2>Thermals &amp; Memory <span id="th-status" class="pill">—</span></h2>
+    <div class="metrics">
+      <div class="metric"><div class="label">SoC Max (°C)</div><div class="val" id="m-soc">N/A</div></div>
+      <div class="metric"><div class="label">Skin / Bat (°C)</div><div class="val" id="m-skin">N/A</div></div>
+      <div class="metric"><div class="label">RSS (MB)</div><div class="val" id="m-rss">N/A</div></div>
+      <div class="metric"><div class="label">MemAvail (MB)</div><div class="val" id="m-avail">N/A</div></div>
+    </div>
+    <svg id="spark-rss" class="spark" viewBox="0 0 320 64" preserveAspectRatio="none"></svg>
+    <div class="note" id="mem-note">Thermal status: N/A</div>
+  </section>
+
+  <section class="card wide">
+    <h2>Stall Watchdog &amp; Incidents <span id="wd-status" class="pill">—</span></h2>
+    <div class="metrics">
+      <div class="metric"><div class="label">Armed</div><div class="val" id="m-armed">—</div></div>
+      <div class="metric"><div class="label">No-Present (s)</div><div class="val" id="m-np">N/A</div></div>
+      <div class="metric"><div class="label">Never-Pres (s)</div><div class="val" id="m-never">N/A</div></div>
+      <div class="metric"><div class="label">Incidents</div><div class="val" id="m-inc">0</div></div>
+    </div>
+    <div class="table-wrap" id="incidents-box" style="margin-top:8px"></div>
+    <div class="note">Incidents record neutral no-present evidence and heuristic hints, never definitive GPU hang verdicts.</div>
+  </section>
+
+  <section class="card wide">
+    <h2>Driver Stats (FreePVRStats) <span id="drv-status" class="pill">—</span></h2>
+    <div id="drv-box" class="table-wrap"><div class="empty">Loading…</div></div>
+    <div class="note" id="drv-note">Absent driver tag means telemetry unavailable, not a driver hang.</div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const state = { records: [], incidents: [], header: null, live: true, followLatest: true, index: 0 };
+  const $ = (id) => document.getElementById(id);
+  const fmt = (v, suffix = "", digits = 1) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) + suffix : "N/A");
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  function renderSpark(svgId, values, color) {
+    const svg = $(svgId);
+    const nums = values.filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (!nums.length) {
+      svg.innerHTML = "";
+      return;
+    }
+    const min = Math.min(...nums, 0);
+    const max = Math.max(...nums, min + 1);
+    const n = Math.max(values.length - 1, 1);
+    const pts = [];
+    values.forEach((v, i) => {
+      if (typeof v !== "number" || !Number.isFinite(v)) return;
+      const x = (i / n) * 320;
+      const y = 58 - ((v - min) / (max - min)) * 50;
+      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    });
+    svg.innerHTML = pts.length
+      ? `<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.join(" ")}" />`
+      : "";
+  }
+
+  function setPill(id, text, cls = "") {
+    const el = $(id);
+    el.textContent = text;
+    el.className = "pill" + (cls ? " " + cls : "");
+  }
+
+  function renderCurrent() {
+    const total = state.records.length;
+    setPill("count-pill", `${total} pts`);
+    const scrubber = $("scrubber");
+    scrubber.max = String(Math.max(0, total - 1));
+    if (state.followLatest) state.index = Math.max(0, total - 1);
+    state.index = Math.min(Math.max(0, state.index), Math.max(0, total - 1));
+    scrubber.value = String(state.index);
+
+    const hdr = state.header || {};
+    const pm = hdr.package_metadata || {};
+    const sha = typeof pm.icd_sha256 === "string" ? pm.icd_sha256.slice(0, 8) : "none";
+    setPill("icd-pill", `icd: ${pm.variant || "unknown"}:${sha}`);
+    const unc = hdr.clock_uncertainty_ms;
+    setPill("unc-pill", typeof unc === "number" ? `unc: ${unc.toFixed(1)}ms` : "unc: N/A");
+
+    if (!total) {
+      $("scrub-label").textContent = "no records";
+      $("drv-box").innerHTML = `<div class="empty">Waiting for timeline records…</div>`;
+      return;
+    }
+
+    const rec = state.records[state.index];
+    $("scrub-label").textContent = `ep=${rec.measurement_epoch ?? "?"} t=${fmt(rec.monotonic_s, "s")}`;
+    $("scrub-iso").textContent = rec.iso_time || "";
+    setPill("pkg-pill", `pkg: ${rec.package || "?"}`);
+    setPill("layer-pill", `layer: ${rec.layer_status || "?"}`, rec.layer_status === "active" || rec.layer_status === "manual" ? "ok" : "warn");
+
+    const pres = rec.presentation || {};
+    setPill("pres-status", pres.status || "unavailable", pres.status === "available" ? "ok" : "warn");
+    $("m-fps").textContent = fmt(pres.present_fps, "", 1);
+    $("m-ft").textContent = `${fmt(pres.frame_time_p50_ms, "", 1)} / ${fmt(pres.frame_time_p95_ms, "", 1)}`;
+    $("m-maxd").textContent = fmt(pres.max_delta_ms, "", 1);
+    $("m-hz").textContent = fmt(pres.refresh_hz, "", 0);
+    $("pres-note").textContent = pres.ring_truncated
+      ? "WARNING: SurfaceFlinger latency ring truncated between polls."
+      : "Presentation cadence only (not GPU utilization or GPU execution time).";
+    renderSpark("spark-fps", state.records.map((r) => (r.presentation || {}).present_fps), "#5aa0ff");
+
+    const th = rec.thermals || {};
+    const mem = rec.memory || {};
+    const proc = rec.process || {};
+    setPill("th-status", th.status || "unavailable", th.status === "available" ? "ok" : "warn");
+    $("m-soc").textContent = fmt(th.max_soc_c, "", 1);
+    $("m-skin").textContent = `${fmt(th.skin_c, "", 1)} / ${fmt(th.battery_c, "", 1)}`;
+    $("m-rss").textContent = typeof proc.rss_kb === "number" ? (proc.rss_kb / 1024).toFixed(0) : "N/A";
+    $("m-avail").textContent = typeof mem.mem_available_kb === "number" ? (mem.mem_available_kb / 1024).toFixed(0) : "N/A";
+    $("mem-note").textContent = `Thermal status: ${th.thermal_status ?? "N/A"} · Process status: ${proc.status ?? "N/A"}`;
+    renderSpark("spark-rss", state.records.map((r) => {
+      const kb = (r.process || {}).rss_kb;
+      return typeof kb === "number" ? kb / 1024 : null;
+    }), "#3ddc84");
+
+    const wd = rec.watchdog || {};
+    if (wd.paused) setPill("wd-status", `paused (${wd.pause_reason || "?"})`, "warn");
+    else if (wd.incident_emitted) setPill("wd-status", "incident emitted", "bad");
+    else if (wd.armed) setPill("wd-status", "armed", "ok");
+    else setPill("wd-status", "unarmed");
+    $("m-armed").textContent = wd.armed ? "YES" : "NO";
+    $("m-np").textContent = fmt(wd.no_present_s, "", 1);
+    $("m-never").textContent = fmt(wd.never_presented_s, "", 1);
+    $("m-inc").textContent = String(state.incidents.length);
+
+    if (!state.incidents.length) {
+      $("incidents-box").innerHTML = `<div class="empty">No stall incidents recorded.</div>`;
+    } else {
+      $("incidents-box").innerHTML = `<table><thead><tr><th>Episode</th><th>Stage</th><th>Threshold</th><th>Hint</th><th>Bundle</th></tr></thead><tbody>`
+        + state.incidents.map((inc) =>
+          `<tr><td>${esc(inc.episode_id)}</td><td>${esc(inc.stage)}</td><td>${esc(inc.threshold_s)}s</td><td>${esc(inc.heuristic_hint || "pending")}</td><td>${esc(inc.bundle_path || "")}</td></tr>`
+        ).join("")
+        + `</tbody></table>`;
+    }
+
+    const drv = rec.driver_stats || {};
+    const streams = Array.isArray(drv.streams) ? drv.streams : [];
+    if (drv.status !== "available" && !streams.length) {
+      setPill("drv-status", drv.reason || "unavailable", "warn");
+      $("drv-box").innerHTML = `<div class="empty">UNAVAILABLE (${esc(drv.reason || "absent")}) — absent driver tag does not imply driver hang.</div>`;
+    } else {
+      setPill("drv-status", drv.status || "unavailable", drv.status === "available" ? "ok" : "warn");
+      const rows = streams.map((s) => {
+        const c = s.counters || {};
+        const inf = s.inflight || {};
+        return `<tr>
+          <td>${esc(s.lineage)}</td>
+          <td>${esc(s.counter_epoch)}</td>
+          <td>${esc(s.attach_mode)}</td>
+          <td>${esc(s.status)}${s.stale ? " (stale)" : ""}</td>
+          <td>${esc(s.seq)}</td>
+          <td>${esc(s.sequence_gaps)}</td>
+          <td>${esc(c.submit_count ?? "N/A")}</td>
+          <td>${esc(c.present_count ?? "N/A")}</td>
+          <td>${esc(c.compile_count ?? "N/A")}</td>
+          <td>${esc(c.fence_wait_count ?? "N/A")}</td>
+          <td>${esc(c.alloc_requested_bytes ?? "N/A")}</td>
+          <td>${esc(inf.oldest_op_type ?? "none")} (${esc(inf.oldest_op_age_ms ?? "N/A")}ms)</td>
+        </tr>`;
+      }).join("");
+      $("drv-box").innerHTML = `<table><thead><tr>
+        <th>Lineage</th><th>Epoch</th><th>Attach</th><th>Status</th><th>Seq</th><th>Gaps</th>
+        <th>Submits</th><th>Presents</th><th>Compiles</th><th>FenceWaits</th><th>AllocReq(B)</th><th>Oldest Inflight</th>
+      </tr></thead><tbody>${rows}</tbody></table>`;
+      const drp = drv.dropped || {};
+      $("drv-note").textContent = `Drops: pre_session=${drp.pre_session ?? 0} retired_epoch=${drp.retired_epoch ?? 0} duplicate=${drp.duplicate ?? 0} ooo=${drp.out_of_order ?? 0} gaps=${drp.sequence_gaps ?? 0}`;
+    }
+  }
+
+  async function refresh() {
+    try {
+      const resp = await fetch("/api/timeline");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.records = Array.isArray(data.records) ? data.records : [];
+      state.incidents = Array.isArray(data.incidents) ? data.incidents : [];
+      state.header = data.header || null;
+      renderCurrent();
+    } catch (_err) {
+      // Keep last known view on transient disconnect.
+    }
+  }
+
+  $("scrubber").addEventListener("input", (e) => {
+    state.followLatest = Number(e.target.value) >= state.records.length - 1;
+    state.index = Number(e.target.value);
+    renderCurrent();
+  });
+  $("refresh-btn").addEventListener("click", refresh);
+  $("toggle-live").addEventListener("click", () => {
+    state.live = !state.live;
+    $("toggle-live").textContent = `Live: ${state.live ? "ON" : "OFF"}`;
+    if (state.live) refresh();
+  });
+
+  refresh();
+  setInterval(() => { if (state.live) refresh(); }, 1000);
+})();
+</script>
+</body>
+</html>
