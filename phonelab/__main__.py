@@ -1,4 +1,4 @@
-"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | telemetry | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
@@ -45,6 +45,7 @@ from .record import handle_record_cli, register_record_cli
 from .sessions import Registry
 from .ssim import handle_ssim_cli, register_ssim_cli
 from .staging import handle_staging_cli, register_staging_cli
+from .telemetry import handle_telemetry_cli, register_telemetry_cli
 from .vitals import handle_bench_cli, handle_vitals_cli, register_bench_cli, register_vitals_cli
 
 DEFAULT_RUNS_DIR = "runs/phone-lab-runs"
@@ -423,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_vitals_cli(sub, device)
     register_bench_cli(sub, device)
     register_faults_cli(sub, device)
+    register_telemetry_cli(sub, device)
 
     return parser
 
@@ -936,6 +938,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_bench_cli(adb, args)
     if args.command == "faults":
         return handle_faults_cli(adb, args)
+    if args.command == "telemetry":
+        return handle_telemetry_cli(adb, args, device_dir=device_dir)
     return 2
 
 
