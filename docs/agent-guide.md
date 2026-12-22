@@ -7,7 +7,7 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **47** commands (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `5ee899edb5fbaa3a978d1f4520d201725fd5cc80abde43f68f085ded53fa93d0`.
+Describe fingerprint (SHA-256): `758e16ce59b214471fa102b16477fd535811cc54cb68e108e2249e9b12f8af04`.
 
 ## Safety Boundaries
 
@@ -182,9 +182,10 @@ acquire a cooperative device lock.
 | Argument | Kind | Required | Default | Choices | Help |
 | --- | --- | --- | --- | --- | --- |
 | `--ttl` | `float` | no | `1800.0` | — | lock TTL in seconds (default 1800) |
+| `--wait-timeout` | `float` | no | `0.0` | — | bounded wait in seconds for another holder to release (default 0: fail immediately) |
 | `--session` | `bool` | no | `false` | — | open a durable multi-turn session journal bound to this lease generation |
 | `--workload` | `str` | no | — | — | optional workload domain (e.g. gpu, edgetpu, freesched) |
-| `--pid` | `int` | no | — | — | holder PID to monitor on this host (new locks default to parent PID) |
+| `--pid` | `int` | no | — | — | holder PID to monitor on this host (default: none; the lease lasts until release or TTL expiry) |
 | `--process-start-token` | `str` | no | — | — | optional holder process start token |
 | `--force` | `bool` | no | `false` | — | override an existing live lock |
 | `--device-key` | `str` | no | — | — | explicit lock key (skip device resolution) |

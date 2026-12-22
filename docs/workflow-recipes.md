@@ -62,6 +62,10 @@ python3 -m phonelab lock renew --device <alias> --owner <owner> --ttl 900 --json
 python3 -m phonelab lock release --device <alias> --owner <owner> --json
 ```
 
+The lease outlives the shell that acquired it: without `--pid` it tracks no process and lasts until
+`release` or TTL expiry, which quarantines the device. Pass `--pid` only for a process that lives as
+long as the work. Add `--wait-timeout <seconds>` to `lock acquire` to wait for another owner's release.
+
 Renew roughly every `300` seconds (one-third of TTL). A nested `lock run` inside an active
 `--session` opens a child journal and never finalizes the outer session.
 

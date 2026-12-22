@@ -4,7 +4,7 @@
 
 Schema: `phonelab.cli-schema.v1` | Result: `phonelab.result.v1` | Metrics: `phonelab.invocation.v1`.
 Commands: **47** (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `5ee899edb5fbaa3a978d1f4520d201725fd5cc80abde43f68f085ded53fa93d0`.
+Describe fingerprint (SHA-256): `758e16ce59b214471fa102b16477fd535811cc54cb68e108e2249e9b12f8af04`.
 
 Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 
@@ -92,7 +92,7 @@ Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 - `exec`: `--timeout`, `--kill-after`, `--host-grace`, `--probe-interval`, `--probe-timeout`, `--probe-failures`, `--stall-timeout`, `--renew-lease`, `--capture-faults`, `--no-capture-faults`, `--recover-reboot`, `<exec_cmd>`
 - `inventory`: _(no command-specific arguments)_
 - `key`: `<keycode> *`, `--display`, `--hold-ms`
-- `lock acquire`: `--ttl`, `--session`, `--workload`, `--pid`, `--process-start-token`, `--force`, `--device-key`, `--pool-config`
+- `lock acquire`: `--ttl`, `--wait-timeout`, `--session`, `--workload`, `--pid`, `--process-start-token`, `--force`, `--device-key`, `--pool-config`
 - `lock reconcile`: `--reason *`, `--device-key`, `--pool-config`
 - `lock release`: `--force`, `--device-key`, `--pool-config`
 - `lock renew`: `--ttl`, `--workload`, `--device-key`, `--pool-config`
