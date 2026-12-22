@@ -29,7 +29,7 @@ from .driving import (
     resolve_coordinates,
     tap_xy,
 )
-from .exec_cmd import handle_exec_cli, usage_error as exec_usage_error
+from .exec_cmd import handle_exec_cli, refuse_before_resolve, usage_error as exec_usage_error
 from .faults import handle_faults_cli, register_faults_cli
 from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_RESTORE, OwnerHandoff
 from .journal import list_unresolved_journals
@@ -833,6 +833,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         problem = exec_usage_error(args)
         if problem:
             return _emit_error(args, problem, code=2, command="exec", reason="invalid_argument", retryable=False)
+        refused = refuse_before_resolve(args)
+        if refused is not None:
+            return refused
     if args.command == "cua" and not args.driver:
         return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
     if args.command == "trail":

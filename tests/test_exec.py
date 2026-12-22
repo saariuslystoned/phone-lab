@@ -24,7 +24,7 @@ from phonelab.adb import Adb
 from phonelab.exec_cmd import (
     EXIT_DEVICE_HUNG,
     EXIT_LOCK_ERROR,
-    EXIT_RECOVERY_DENIED,
+    EXIT_ROLE_DENIED,
     EXIT_STALL_TIMEOUT,
     EXIT_TIMEOUT_KILLED,
     STATUS_EXIT_CODES,
@@ -164,7 +164,7 @@ class ExecCase(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
-        for name in [n for n in os.environ if n.startswith("PHONELAB_LEASE_")]:
+        for name in [n for n in os.environ if n.startswith("PHONELAB_LEASE_") or n == "ANDROID_SERIAL"]:
             del os.environ[name]
 
     def write_pool(self, role: str, serial: str = SERIAL):
@@ -437,21 +437,52 @@ class FaultCaptureTests(ExecCase):
         self.assertLess(time.monotonic() - t0, 5)
 
 
+class RoleGateTests(ExecCase):
+    """Holding a lease is not enough: the exact serial must be listed as role 'lab'."""
+
+    def assert_denied(self, recover_reboot: bool = False):
+        limits = {"recover_reboot": True, "probe_interval_s": 60} if recover_reboot else {}
+        res = self.exec("reboot", **limits)
+        self.assertEqual((res["status"], res["exit_code"]), ("role_denied", EXIT_ROLE_DENIED))
+        self.assertEqual((res["ok"], res["reason"], res["retryable"]), (False, "role_forbidden", False))
+        self.assertTrue(RESULT_KEYS <= set(res))
+        self.assertEqual((res["recovery"] or {}).get("outcome"), "denied" if recover_reboot else None)
+        self.assertNotIn(SERIAL, json.dumps(res))
+        self.assertEqual(self.calls(), "", "nothing may reach a device that is not role 'lab'")
+
+    def test_every_device_that_is_not_an_exact_lab_entry_is_refused_despite_a_lease(self):
+        self.lease()
+        entry = {"alias": KEY, "codename": KEY, "serial": SERIAL}
+        pools = {
+            "personal": [{**entry, "role": "personal"}],
+            "role missing": [entry],
+            "unknown role": [{**entry, "role": "LAB"}],
+            "unlisted": [],
+            "lab phone with the same codename but another serial": [{**entry, "role": "lab", "serial": OTHER_SERIAL}],
+            "listed twice": [{**entry, "role": "lab"}, {**entry, "alias": "twin", "role": "personal"}],
+        }
+        for name, devices in pools.items():
+            self.pool.write_text(json.dumps({"devices": devices}), encoding="utf-8")
+            for recover_reboot in (False, True):
+                with self.subTest(name, recover_reboot=recover_reboot):
+                    self.assert_denied(recover_reboot)
+        self.pool.write_text("{not json", encoding="utf-8")
+        self.assert_denied()
+        self.pool.unlink()
+        self.assert_denied()
+
+    def test_role_is_checked_before_the_lease(self):
+        self.write_pool("personal")
+        self.assert_denied()
+
+    def test_lab_device_may_run_any_command_without_recover_reboot(self):
+        self.lease()
+        res = self.exec("echo ran")
+        self.assertEqual((res["status"], res["stdout"], res["recovery"]), ("ok", "ran\n", None))
+
+
 class RecoveryTests(ExecCase):
     HUNG = {**WatchdogTests.FAST, "recover_reboot": True}
-
-    def test_personal_unlisted_or_lookalike_devices_are_refused_before_anything_runs(self):
-        self.lease()
-        self.flag("hung")
-        # The last case is a lab phone with the same codename but another serial.
-        for role, serial in (("personal", SERIAL), ("lab", OTHER_SERIAL)):
-            self.write_pool(role, serial)
-            res = self.exec("sleep 60", **self.HUNG)
-            self.assertEqual((res["status"], res["exit_code"]), ("recovery_denied", EXIT_RECOVERY_DENIED))
-            self.assertEqual(res["recovery"]["outcome"], "denied")
-        self.pool.unlink()
-        self.assertEqual(self.exec("sleep 60", **self.HUNG)["status"], "recovery_denied")
-        self.assertEqual(self.calls(), "")
 
     def test_lab_device_reboots_and_waits_for_the_new_boot(self):
         self.lease()
@@ -487,7 +518,7 @@ class RecoveryTests(ExecCase):
     def test_role_and_lease_are_checked_again_right_before_the_reboot(self):
         self.lease()
         self.flag("hung")
-        with mock.patch.object(exec_cmd, "_reboot_denial", side_effect=[None, "role changed"]):
+        with mock.patch.object(exec_cmd, "_role_denial", side_effect=[None, "role changed"]):
             self.assertEqual(self.exec("sleep 60", **self.HUNG)["recovery"]["outcome"], "denied")
         with mock.patch.object(exec_cmd._Lease, "still_held", return_value=False):
             self.assertEqual(self.exec("sleep 60", **self.HUNG)["recovery"]["outcome"], "denied")
@@ -498,7 +529,7 @@ class CliTests(ExecCase):
     def cli(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch("phonelab.__main__._resolve_adb", return_value=self.adb),
+            mock.patch("phonelab.__main__._resolve_adb", return_value=self.adb) as self.resolve,
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
@@ -517,13 +548,50 @@ class CliTests(ExecCase):
         self.assertIn("status=nonzero exit=9", err)
         self.assertNotIn(SERIAL, err)
 
-    def test_lock_error_and_recovery_denied_exit_codes(self):
+    def test_lock_error_exit_code(self):
         rc, out, _ = self.cli("--lock-owner", OWNER, "--json", "--", "true")
         self.assertEqual((rc, json.loads(out)["status"]), (EXIT_LOCK_ERROR, "lock_error"))
+
+    def assert_cli_denied(self, *selector: str, resolved: bool = False):
+        rc, out, _ = self.cli("--lock-owner", OWNER, "--json", *selector, "--", "reboot")
+        res = json.loads(out)
+        self.assertEqual((rc, res["status"], res["reason"]), (EXIT_ROLE_DENIED, "role_denied", "role_forbidden"))
+        self.assertTrue(RESULT_KEYS <= set(res))
+        self.assertNotIn(SERIAL, out)
+        self.assertEqual(self.resolve.called, resolved, "adb device resolution")
+        self.assertEqual(self.calls(), "")
+
+    def test_personal_device_is_refused_before_adb_is_started(self):
+        self.lease()
+        lab = {"alias": "other-lab", "role": "lab", "serial": OTHER_SERIAL}
+        personal = {"alias": "yogi", "codename": KEY, "role": "personal", "serial": SERIAL}
+        self.pool.write_text(json.dumps({"devices": [lab, personal]}), encoding="utf-8")
+        self.assert_cli_denied("--device", "yogi")
+        self.assert_cli_denied("--serial", SERIAL)
+        self.assert_cli_denied("--serial", "SYNTH_UNLISTED")
+        with mock.patch.dict(os.environ, {"ANDROID_SERIAL": SERIAL}):
+            self.assert_cli_denied()
+        # Without a decisive selector the exact serial is known only after resolution.
+        self.assert_cli_denied(resolved=True)
+        self.assert_cli_denied("--device", "other-lab", resolved=True)
+        rc, out, err = self.cli("--lock-owner", OWNER, "--device", "yogi", "--", "reboot")
+        self.assertEqual((rc, out), (EXIT_ROLE_DENIED, ""))
+        self.assertIn("status=role_denied exit=3", err)
+
+    def test_pool_without_a_lab_device_is_refused_before_adb_is_started(self):
         self.lease()
         self.write_pool("personal")
-        rc, out, _ = self.cli("--lock-owner", OWNER, "--recover-reboot", "--json", "--", "true")
-        self.assertEqual((rc, json.loads(out)["status"]), (EXIT_RECOVERY_DENIED, "recovery_denied"))
+        self.assert_cli_denied()
+        self.pool.write_text("{not json", encoding="utf-8")
+        self.assert_cli_denied()
+        self.pool.unlink()
+        self.assert_cli_denied()
+        self.assert_cli_denied("--device", KEY)
+
+    def test_lab_device_runs_by_alias_or_serial(self):
+        self.lease()
+        for selector in (("--device", KEY), ("--serial", SERIAL)):
+            self.assertEqual(self.cli("--lock-owner", OWNER, *selector, "--", "echo ran")[:2], (0, "ran\n"))
 
     def test_usage_errors_exit_2_without_touching_a_device(self):
         nan_or_zero = (["--timeout", "0"], ["--timeout", "nan"], ["--kill-after", "0"], ["--host-grace", "-1"],

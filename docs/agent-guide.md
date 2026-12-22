@@ -7,14 +7,14 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **47** commands (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `07e312340e4632246bd87131f981d0548fb2881c3a09c9c69068f48eebfe9f57`.
+Describe fingerprint (SHA-256): `3c82eda758939ebbe8ed70dd593ae8b55ad5f1d9fa3ca62b6d4d74bc3bc0521a`.
 
 ## Safety Boundaries
 
 - **No general ADB passthrough:** Use typed `phonelab` commands rather than unscoped raw `adb`.
 - **No PATH interception:** `phone-lab` does not shadow or intercept system `adb` binaries.
 - **No unrestricted settings or package management:** Covered device mutations require an active lease and open session journal; destructive and provisioning actions are `lab`-role only.
-- **No arbitrary shell wrappers:** `lock run -- <cmd>` is restricted to explicitly configured `role: "lab"` devices; unlisted devices fail closed to `role: "personal"`.
+- **No arbitrary shell wrappers:** `lock run -- <cmd>` and `exec -- <cmd>` are restricted to explicitly configured `role: "lab"` devices; unlisted devices fail closed to `role: "personal"`.
 - **Explicit device selection:** Pass `--device <alias>`, `--model <model>`, or `--serial <serial>` when multiple devices are attached. Never log or commit real serials.
 - **Check raw ADB hygiene:** Run `python3 tools/lint_raw_adb.py` (warning-only by default; `--strict` fails on unexempted invocations).
 
@@ -57,7 +57,7 @@ Reserved owner handoff exit code: `20`.
 | `dismiss-modals` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | detect and dismiss blocking system dialogs |
 | `double-tap` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | tap twice at the same pixel |
 | `drag` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | drag from (x1,y1) to (x2,y2) via `input -d` |
-| `exec` | `typed` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4`, `30`, `31`, `32` | run a device shell command under a held lease with timeouts and a hang watchdog (accepts `--`) |
+| `exec` | `typed` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4`, `30`, `31`, `32` | run a device shell command under a held lease with timeouts and a hang watchdog (lab devices only) (accepts `--`) |
 | `fastboot` | `compat` | `control` | yes | yes | no | `0`, `1`, `2` | run a guarded fastboot operation on a lab device (accepts `--`) |
 | `faults check-gpu` | `compat` | `observation` | yes | no | no | `0`, `1`, `2`, `3` | run preflight GPU wedge detector |
 | `faults diff` | `compat` | `host_only` | no | no | no | `0`, `1`, `2`, `3` | diff two fault snapshot JSON files |
@@ -142,7 +142,7 @@ list attached devices (ADB, fastboot, and configured SSH pool).
 
 ### `exec`
 
-run a device shell command under a held lease with timeouts and a hang watchdog.
+run a device shell command under a held lease with timeouts and a hang watchdog (lab devices only).
 
 | Argument | Kind | Required | Default | Choices | Help |
 | --- | --- | --- | --- | --- | --- |
@@ -156,7 +156,7 @@ run a device shell command under a held lease with timeouts and a hang watchdog.
 | `--renew-lease` | `bool` | no | `false` | — | keep the held lease renewed while the command runs |
 | `--capture-faults` | `bool` | no | `true` | — | add a bounded fault snapshot after a timeout, stall, or hang (default on) |
 | `--no-capture-faults` | `bool` | no | `true` | — | skip the fault snapshot |
-| `--recover-reboot` | `bool` | no | `false` | — | on device_hung, reboot and wait for boot; explicit role 'lab' devices only |
+| `--recover-reboot` | `bool` | no | `false` | — | on device_hung, reboot and wait for boot |
 | `<exec_cmd>` | `str` | no | — | — | device command after --; one argument is a shell script, several are quoted verbatim |
 
 ### `inventory`

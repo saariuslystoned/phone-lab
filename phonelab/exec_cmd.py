@@ -7,7 +7,10 @@ Three independent limits bound every run:
 3. Side channel: a second bounded `true` shell probes adbd while the command runs, so a wedged
    GPU driver or adbd is reported as `device_hung` long before the timeout expires.
 
-Every follow-up (remote cleanup, fault snapshot, opt-in lab-only reboot) has its own time budget.
+Every follow-up (remote cleanup, fault snapshot, opt-in reboot) has its own time budget.
+
+The command is arbitrary, so the whole subcommand is lab-only: the exact serial must be listed as role
+'lab' in the pool config, checked before the lease and before anything reaches the device.
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from .adb import AdbError
-from .devices import assert_lab_device
+from .devices import assert_lab_device, load_pool_config, resolve_pool_entry
 from .faults import capture_fault_snapshot
 from .handoff import OwnerHandoff
 from .lock import (
@@ -49,9 +52,9 @@ STATUS_TIMEOUT_KILLED = "timeout_killed"
 STATUS_STALL_TIMEOUT = "stall_timeout"
 STATUS_DEVICE_HUNG = "device_hung"
 STATUS_LOCK_ERROR = "lock_error"
-STATUS_RECOVERY_DENIED = "recovery_denied"
+STATUS_ROLE_DENIED = "role_denied"
 
-EXIT_RECOVERY_DENIED = 3
+EXIT_ROLE_DENIED = 3
 EXIT_LOCK_ERROR = 4
 EXIT_TIMEOUT_KILLED = 30
 EXIT_STALL_TIMEOUT = 31
@@ -59,7 +62,7 @@ EXIT_DEVICE_HUNG = 32
 
 # `ok` and `nonzero` pass the device command's own exit code through instead.
 STATUS_EXIT_CODES: dict[str, int] = {
-    STATUS_RECOVERY_DENIED: EXIT_RECOVERY_DENIED,
+    STATUS_ROLE_DENIED: EXIT_ROLE_DENIED,
     STATUS_LOCK_ERROR: EXIT_LOCK_ERROR,
     STATUS_TIMEOUT_KILLED: EXIT_TIMEOUT_KILLED,
     STATUS_STALL_TIMEOUT: EXIT_STALL_TIMEOUT,
@@ -484,16 +487,39 @@ def _require_lease(adb: Any, owner: str | None, lock_dir: str | Path | None, no_
     )
 
 
-def _reboot_denial(adb: Any) -> str | None:
-    """Return why this exact device may not be rebooted, or None when it is an explicit lab device.
+def _role_denial(serial: str | None) -> str | None:
+    """Return why this exact device may not run `exec`, or None when it is an explicit lab device.
 
     Uses the exact-serial allowlist that guards fastboot and provisioning. Codename or model matches are
     not enough: a personal phone can share both with a lab phone.
     """
     try:
-        assert_lab_device(adb.serial, None)
+        assert_lab_device(serial, None)
     except AdbError as exc:
-        return f"--recover-reboot denied: {exc}"
+        return str(exc)
+    return None
+
+
+def _selector_denial(args: argparse.Namespace) -> str | None:
+    """Refuse what the pool config alone can refuse, before adb is even started.
+
+    None is not an authorization: `run_exec` still checks the exact serial after device resolution.
+    """
+    serial = args.serial or os.environ.get("ANDROID_SERIAL")
+    if serial:
+        return _role_denial(serial)
+    try:
+        config = load_pool_config()
+    except AdbError as exc:
+        return str(exc)
+    if not any(entry.role == "lab" for entry in config.devices):
+        return "no device is listed as role 'lab' in the pool config"
+    if args.device:
+        # An ambiguous name proves nothing here; the exact serial decides after resolution.
+        with contextlib.suppress(AdbError):
+            entry = resolve_pool_entry(query=args.device, pool_config=config)
+            if entry is not None and entry.role != "lab":
+                return f"refusing non-lab device {entry.alias!r}: explicit role 'lab' required"
     return None
 
 
@@ -569,7 +595,7 @@ def _recover_by_reboot(adb: Any, lease: _Lease, options: ExecOptions) -> dict[st
             **extra,
         }
 
-    denial = _reboot_denial(adb)  # re-check: the pool file may have changed since preflight
+    denial = _role_denial(adb.serial)  # re-check: the pool file may have changed since preflight
     if denial:
         return _done("denied", reason=denial)
     if not lease.still_held():
@@ -629,6 +655,18 @@ def _result(status: str, *, exit_code: int | None = None, **fields: Any) -> dict
     return build_result_envelope(ok=status == STATUS_OK, exit_code=code, command="exec", **payload)
 
 
+def _role_denied_result(denial: str, *, recover_reboot: bool) -> dict[str, Any]:
+    return _result(
+        STATUS_ROLE_DENIED,
+        error=f"exec refused: {denial}",
+        reason="role_forbidden",
+        retryable=False,
+        next_action="use policy-checked phonelab commands; only the owner may list this exact serial as "
+        "role 'lab' in pool.json",
+        recovery={"requested": True, "outcome": "denied", "reason": denial} if recover_reboot else None,
+    )
+
+
 def _lock_error_result(exc: LockError, **fields: Any) -> dict[str, Any]:
     return _result(
         STATUS_LOCK_ERROR,
@@ -649,20 +687,12 @@ def run_exec(
     lock_dir: str | Path | None = None,
     no_lock: bool = False,
 ) -> dict[str, Any]:
-    """Run one device command under the caller's lease and return a redacted structured result."""
+    """Run one lab-device command under the caller's lease and return a redacted structured result."""
     options.validate()
+    if denial := _role_denial(adb.serial):
+        return redact_obj(_role_denied_result(denial, recover_reboot=options.recover_reboot), adb)
     try:
         lease = _require_lease(adb, owner, lock_dir, no_lock)
-        if options.recover_reboot and (denial := _reboot_denial(adb)):
-            result = _result(
-                STATUS_RECOVERY_DENIED,
-                error=denial,
-                reason="role_forbidden",
-                retryable=False,
-                next_action="drop --recover-reboot, or have the owner list this exact device as role 'lab'",
-                recovery={"requested": True, "outcome": "denied", "reason": denial},
-            )
-            return redact_obj(result, adb)
         # The lease owner may need exec to stop its own workload, so busy processes do not block it.
         with device_guard(
             adb, owner=lease.owner, lock_dir=lock_dir, command="exec", check_busy=False
@@ -835,7 +865,7 @@ def _supervise(
         ),
         STATUS_DEVICE_HUNG: (
             f"device stopped answering ({probe_failures} consecutive failed probes)",
-            "stop using the device; on a lab device re-run with --recover-reboot, otherwise ask the owner",
+            "stop using the device; re-run with --recover-reboot to reboot it, or ask the owner",
         ),
     }[status]
     if options.recover_reboot and fields["recovery"]["outcome"] == "recovered":
@@ -848,6 +878,14 @@ def _supervise(
 # ---------------------------------------------------------------------------
 
 
+def refuse_before_resolve(args: argparse.Namespace) -> int | None:
+    """Print a role refusal and return its exit code, or None to go on and resolve the device."""
+    denial = _selector_denial(args)
+    if denial is None:
+        return None
+    return _emit(args, redact_obj(_role_denied_result(denial, recover_reboot=args.recover_reboot)))
+
+
 def handle_exec_cli(adb: Any, args: argparse.Namespace) -> int:
     result = run_exec(
         adb,
@@ -857,8 +895,12 @@ def handle_exec_cli(adb: Any, args: argparse.Namespace) -> int:
         lock_dir=args.lock_dir,
         no_lock=args.no_lock,
     )
+    return _emit(args, result)
+
+
+def _emit(args: argparse.Namespace, result: dict[str, Any]) -> int:
     status, code = result["status"], int(result["exit_code"])
-    if status not in (STATUS_OK, STATUS_LOCK_ERROR, STATUS_RECOVERY_DENIED):
+    if status not in (STATUS_OK, STATUS_LOCK_ERROR, STATUS_ROLE_DENIED):
         # A passed-through device exit code such as 4 must not be logged as lock contention.
         note_invocation_outcome("error")
 

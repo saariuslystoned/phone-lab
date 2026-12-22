@@ -10,7 +10,7 @@ Authoritative safety rules injected byte-identically into `skills/phone-lab/SKIL
 `AGENTS.md` by `tools/gen_agent_guide.py`.
 
 <!-- BEGIN:SAFETY_CONTRACT -->
-- `PL-SAFE-01`: **Authorization & role:** Ask when target or workload authority is missing. Unlisted devices default to `role: "personal"`; unknown roles fail closed (exit `3`). Destructive ops, provisioning, fastboot, and `lock run` child commands are `lab`-role only.
+- `PL-SAFE-01`: **Authorization & role:** Ask when target or workload authority is missing. Unlisted devices default to `role: "personal"`; unknown roles fail closed (exit `3`). Destructive ops, provisioning, fastboot, `lock run` child commands, and `exec` are `lab`-role only.
 - `PL-SAFE-02`: **Unambiguous selection:** Pass explicit `--device <alias>`, `--model <model>`, or `--serial <serial>` when multiple devices attach. Never implicitly select `emulator-*`, mix conflicting selectors, or log/commit real serials or local paths.
 - `PL-SAFE-03`: **Single-host leases:** Use `lock run` for bounded work and `lock acquire --session` (renew/release) for multi-turn ownership. Never bypass active leases or covered mutations with raw `adb`, expose tokens, or alter security settings/Play Protect/PIN keyguards.
 - `PL-SAFE-04`: **Journals & recovery:** Preserve owner edits and journal restoration bounds (never promise restoration of uncovered mutations). Stop on quarantine; inspect `lock status` and use `lock reconcile` after verifying idle state.
@@ -162,8 +162,9 @@ session receipt format (`phonelab.session-receipt.v1`).
 
 ### Bounded device commands (`exec`)
 
-Run any device shell command that could wedge the GPU or `adbd` through `exec`. It needs a lease you
-already hold and always returns:
+Run any device shell command that could wedge the GPU or `adbd` through `exec`. Like `lock run`, it is
+lab-only: the exact serial must be listed as `role: "lab"` in `pool.json`. It needs a lease you already
+hold and always returns:
 
 ```bash
 python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
@@ -179,15 +180,15 @@ python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
 | `status` | Exit | Meaning |
 | --- | --- | --- |
 | `ok` / `nonzero` | command's own | The command finished. |
-| `recovery_denied` | `3` | `--recover-reboot` on a device that is not explicitly `role: "lab"`; nothing ran. |
+| `role_denied` | `3` | The exact serial is not listed as `role: "lab"` (personal, unlisted, or unknown role); nothing ran, with or without a lease. |
 | `lock_error` | `4` | No matching lease (nothing ran), or the lease was lost and the command was stopped. |
 | `timeout_killed` | `30` | `--timeout` expired; `timed_out_by` says which side stopped it. |
 | `stall_timeout` | `31` | No output for `--stall-timeout` seconds while the device still answered. |
 | `device_hung` | `32` | `--probe-failures` consecutive probes failed. |
 
-`--recover-reboot` reboots on `device_hung` only, and only when the exact serial is listed as
-`role: "lab"` in `pool.json`; the run still exits `32`, with the outcome in `recovery`. The `faults`
-snapshot has no baseline, so its entries can predate the command.
+`--recover-reboot` reboots on `device_hung` only, after checking the role and the lease again; the run
+still exits `32`, with the outcome in `recovery`. The `faults` snapshot has no baseline, so its entries
+can predate the command.
 
 ## 8. Structured Owner Handoffs (`exit 20`)
 

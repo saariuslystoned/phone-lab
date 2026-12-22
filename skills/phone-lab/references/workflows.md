@@ -147,8 +147,9 @@ session receipt format (`phonelab.session-receipt.v1`).
 
 ### Bounded device commands (`exec`)
 
-Run any device shell command that could wedge the GPU or `adbd` through `exec`. It needs a lease you
-already hold and always returns:
+Run any device shell command that could wedge the GPU or `adbd` through `exec`. Like `lock run`, it is
+lab-only: the exact serial must be listed as `role: "lab"` in `pool.json`. It needs a lease you already
+hold and always returns:
 
 ```bash
 python3 -P -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
@@ -164,15 +165,15 @@ python3 -P -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 
 | `status` | Exit | Meaning |
 | --- | --- | --- |
 | `ok` / `nonzero` | command's own | The command finished. |
-| `recovery_denied` | `3` | `--recover-reboot` on a device that is not explicitly `role: "lab"`; nothing ran. |
+| `role_denied` | `3` | The exact serial is not listed as `role: "lab"` (personal, unlisted, or unknown role); nothing ran, with or without a lease. |
 | `lock_error` | `4` | No matching lease (nothing ran), or the lease was lost and the command was stopped. |
 | `timeout_killed` | `30` | `--timeout` expired; `timed_out_by` says which side stopped it. |
 | `stall_timeout` | `31` | No output for `--stall-timeout` seconds while the device still answered. |
 | `device_hung` | `32` | `--probe-failures` consecutive probes failed. |
 
-`--recover-reboot` reboots on `device_hung` only, and only when the exact serial is listed as
-`role: "lab"` in `pool.json`; the run still exits `32`, with the outcome in `recovery`. The `faults`
-snapshot has no baseline, so its entries can predate the command.
+`--recover-reboot` reboots on `device_hung` only, after checking the role and the lease again; the run
+still exits `32`, with the outcome in `recovery`. The `faults` snapshot has no baseline, so its entries
+can predate the command.
 
 ## 8. Structured Owner Handoffs (`exit 20`)
 
