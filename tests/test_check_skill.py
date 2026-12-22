@@ -294,10 +294,11 @@ class SkillValidatorNegativeFixturesTests(unittest.TestCase):
             cmd_md = root / "skills" / "phone-lab" / "references" / "commands.md"
             text = cmd_md.read_text(encoding="utf-8")
             text = text.replace("`inventory`", "`invent_removed`")
-            text = text.replace("**46**", "**99**")
-            text = text.replace(gen_agent_guide.compute_describe_fingerprint(
-                __import__("phonelab.registry", fromlist=["build_describe_payload"]).build_describe_payload(build_parser(raise_on_error=True))
-            ), "0" * 64)
+            payload = __import__("phonelab.registry", fromlist=["build_describe_payload"]).build_describe_payload(
+                build_parser(raise_on_error=True)
+            )
+            text = text.replace(f"**{payload['command_count']}**", "**0**")
+            text = text.replace(gen_agent_guide.compute_describe_fingerprint(payload), "0" * 64)
             cmd_md.write_text(text, encoding="utf-8")
             viols = check_skill.validate_repo(root)
             rules = _rules(viols)
