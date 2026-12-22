@@ -4,7 +4,7 @@
 
 Schema: `phonelab.cli-schema.v1` | Result: `phonelab.result.v1` | Metrics: `phonelab.invocation.v1`.
 Commands: **47** (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `07e312340e4632246bd87131f981d0548fb2881c3a09c9c69068f48eebfe9f57`.
+Describe fingerprint (SHA-256): `3c82eda758939ebbe8ed70dd593ae8b55ad5f1d9fa3ca62b6d4d74bc3bc0521a`.
 
 Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 
@@ -45,7 +45,7 @@ Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 | `dismiss-modals` | `compat` | `interaction` | y | y | y | `0,1,2,3,4` | detect and dismiss blocking system dialogs |
 | `double-tap` | `compat` | `interaction` | y | y | y | `0,1,2,3,4` | tap twice at the same pixel |
 | `drag` | `compat` | `interaction` | y | y | y | `0,1,2,3,4` | drag from (x1,y1) to (x2,y2) via `input -d` |
-| `exec` | `typed` | `interaction` | y | y | y | `0,1,2,3,4,30,31,32` | run a device shell command under a held lease with timeouts and a hang watchdog (`--`) |
+| `exec` | `typed` | `interaction` | y | y | y | `0,1,2,3,4,30,31,32` | run a device shell command under a held lease with timeouts and a hang watchdog (lab devices only) (`--`) |
 | `fastboot` | `compat` | `control` | y | y | n | `0,1,2` | run a guarded fastboot operation on a lab device (`--`) |
 | `faults check-gpu` | `compat` | `observation` | y | n | n | `0,1,2,3` | run preflight GPU wedge detector |
 | `faults diff` | `compat` | `host_only` | n | n | n | `0,1,2,3` | diff two fault snapshot JSON files |

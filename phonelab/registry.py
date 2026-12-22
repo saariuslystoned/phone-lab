@@ -686,7 +686,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         path=("exec",),
-        summary="run a device shell command under a held lease with timeouts and a hang watchdog",
+        summary="run a device shell command under a held lease with timeouts and a hang watchdog (lab devices only)",
         mode="typed",
         requires_device=True,
         mutating=True,
@@ -705,7 +705,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
             ArgSpec(dest="renew_lease", flags=("--renew-lease",), kind="bool", action="store_true", default=False, help="keep the held lease renewed while the command runs"),
             ArgSpec(dest="capture_faults", flags=("--capture-faults",), kind="bool", action="store_true", default=True, help="add a bounded fault snapshot after a timeout, stall, or hang (default on)"),
             ArgSpec(dest="capture_faults", flags=("--no-capture-faults",), kind="bool", action="store_false", default=True, help="skip the fault snapshot"),
-            ArgSpec(dest="recover_reboot", flags=("--recover-reboot",), kind="bool", action="store_true", default=False, help="on device_hung, reboot and wait for boot; explicit role 'lab' devices only"),
+            ArgSpec(dest="recover_reboot", flags=("--recover-reboot",), kind="bool", action="store_true", default=False, help="on device_hung, reboot and wait for boot"),
             ArgSpec(
                 dest="exec_cmd",
                 kind="str",

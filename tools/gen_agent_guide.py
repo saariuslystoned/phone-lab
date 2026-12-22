@@ -240,7 +240,7 @@ def render_agent_guide(payload: dict[str, Any]) -> str:
         "- **No general ADB passthrough:** Use typed `phonelab` commands rather than unscoped raw `adb`.",
         "- **No PATH interception:** `phone-lab` does not shadow or intercept system `adb` binaries.",
         "- **No unrestricted settings or package management:** Covered device mutations require an active lease and open session journal; destructive and provisioning actions are `lab`-role only.",
-        "- **No arbitrary shell wrappers:** `lock run -- <cmd>` is restricted to explicitly configured `role: \"lab\"` devices; unlisted devices fail closed to `role: \"personal\"`.",
+        "- **No arbitrary shell wrappers:** `lock run -- <cmd>` and `exec -- <cmd>` are restricted to explicitly configured `role: \"lab\"` devices; unlisted devices fail closed to `role: \"personal\"`.",
         "- **Explicit device selection:** Pass `--device <alias>`, `--model <model>`, or `--serial <serial>` when multiple devices are attached. Never log or commit real serials.",
         "- **Check raw ADB hygiene:** Run `python3 tools/lint_raw_adb.py` (warning-only by default; `--strict` fails on unexempted invocations).",
         "",
