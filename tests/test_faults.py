@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ from phonelab.faults import (
     capture_fault_snapshot,
     check_stuck_gpu,
     diff_fault_snapshots,
+    is_env_dump_line,
     load_signature_table,
     parse_dmesg,
     parse_dropbox,
@@ -34,11 +36,11 @@ WINDOW_CASES_FIXTURE = FIXTURES_DIR / "fault_window_cases.json"
 FAKE_SERIAL = "9Z8Y7X6W5V4U"
 FAKE_LAN = "198.51.100.77:5555"
 
-LOGCAT_FAULTY = f"""12-13 12:00:01.100  1000  1001 E AndroidRuntime: FATAL EXCEPTION: main on {FAKE_SERIAL}
-12-13 12:00:02.200  1000  1001 F libc    : Fatal signal 11 (SIGSEGV) from {FAKE_LAN}
-12-13 12:00:03.300  1000  1001 E ActivityManager: ANR in com.example.demo
-12-13 12:00:04.400  1000  1001 E Vulkan  : VK_ERROR_DEVICE_LOST
-12-13 12:00:05.500  1000  1001 E PVR     : GPU fault HWR Fence timeout
+LOGCAT_FAULTY = f"""2026-12-13 12:00:01.100 +0000  1000  1001 E AndroidRuntime: FATAL EXCEPTION: main on {FAKE_SERIAL}
+2026-12-13 12:00:02.200 +0000  1000  1001 F libc    : Fatal signal 11 (SIGSEGV) from {FAKE_LAN}
+2026-12-13 12:00:03.300 +0000  1000  1001 E ActivityManager: ANR in com.example.demo
+2026-12-13 12:00:04.400 +0000  1000  1001 E Vulkan  : VK_ERROR_DEVICE_LOST
+2026-12-13 12:00:05.500 +0000  1000  1001 E PVR     : GPU fault HWR Fence timeout
 """
 
 DROPBOX_SAMPLE = """Drop box contents: 4 entries
@@ -74,7 +76,7 @@ class FakeFaultsAdb:
     def __init__(
         self,
         *,
-        logcat: str = "12-13 12:00:00.000 100 100 I Tag: ok\n",
+        logcat: str = "2026-12-13 12:00:00.000 +0000 100 100 I Tag: ok\n",
         dropbox: str = "Drop box contents: 0 entries\n",
         boot_id: str = "boot-uuid-1",
         kmsg: str = KMSG_BEFORE,
@@ -84,6 +86,7 @@ class FakeFaultsAdb:
         gpu_max: str = "850000000",
         gpu_min: str = "150000000",
         unrooted_deny: bool = False,
+        device_clock: str = "",
     ):
         self.serial = FAKE_SERIAL
         self.model = "Test Phone"
@@ -98,6 +101,7 @@ class FakeFaultsAdb:
         self.gpu_max = gpu_max
         self.gpu_min = gpu_min
         self.unrooted_deny = unrooted_deny
+        self.device_clock = device_clock
 
     def redact(self, text: str) -> str:
         return text.replace(self.serial, "<serial>") if self.serial else text
@@ -105,7 +109,13 @@ class FakeFaultsAdb:
     def shell(self, *args: str, timeout: float = 15) -> str:
         cmd = " ".join(args)
         if args[:2] == ("logcat", "-d"):
-            return self.logcat
+            self.logcat_args = args
+            if "-t" not in args:
+                return self.logcat
+            rows = [ln for ln in self.logcat.splitlines() if not ln.startswith("-----")]
+            return "--------- beginning of main\n" + "\n".join(rows[-int(args[args.index("-t") + 1]):]) + "\n"
+        if args == ("date", "+%s"):
+            return self.device_clock + "\n"
         if args[:2] == ("dumpsys", "dropbox"):
             return self.dropbox
         if args[:2] == ("cat", "/proc/sys/kernel/random/boot_id"):
@@ -234,6 +244,190 @@ class SnapshotDiffAndCursorTests(unittest.TestCase):
             diff_reboot = diff_fault_snapshots(s1, s_reboot)
             self.assertEqual(diff_reboot["status"], "GAP_DETECTED")
             self.assertTrue(diff_reboot["boot_reset"])
+
+
+def _log_line(offset_s: float, msg: str, *, tag: str = "SynthApp") -> str:
+    """One `threadtime,year,zone` line `offset_s` after 2026-12-13 12:00:00 UTC."""
+    at = dt.datetime(2026, 12, 13, 12, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=offset_s)
+    return f"{at:%Y-%m-%d %H:%M:%S}.{at.microsecond // 1000:03d} +0000  1000  1001 I {tag}: {msg}"
+
+
+def _device_clock(offset_s: int) -> str:
+    return str(int(dt.datetime(2026, 12, 13, 12, tzinfo=dt.timezone.utc).timestamp()) + offset_s)
+
+
+SYNTH_HANG_MSG = "ring 3 stopped responding"
+SYNTH_HANG_SIGS = {
+    "schema": "phonelab.fault-signatures.v1",
+    "version": "0.1.0",
+    "domain": "synthcore",
+    "signatures": [{"id": "synth_ring_hang", "source": "logcat", "pattern": "SynthCore: ring \\d+ stopped responding"}],
+}
+
+
+class LogcatWindowTests(unittest.TestCase):
+    """`faults diff` must cover the whole before->after window or say that it could not."""
+
+    BASE = ["--------- beginning of main", _log_line(-60, "warmup"), _log_line(-1, "ready")]
+
+    def _snap(self, lines: list[str], clock: int, **kw) -> dict:
+        adb = FakeFaultsAdb(logcat="\n".join(lines) + "\n", device_clock=_device_clock(clock), unrooted_deny=True)
+        return capture_fault_snapshot(adb, **{"logcat_lines": None, **kw})
+
+    def _long_run(self) -> list[str]:
+        """A hang 1 s into the run followed by 3000 ordinary lines."""
+        return [
+            *self.BASE,
+            _log_line(1, SYNTH_HANG_MSG, tag="SynthCore"),
+            *(_log_line(2 + i * 0.1, f"frame {i}") for i in range(3000)),
+        ]
+
+    def test_signature_table_flips_clean_to_fault_for_hang_outside_last_400_lines(self):
+        before = self._snap(self.BASE, 0)
+        after = self._snap(self._long_run(), 400)
+        without = diff_fault_snapshots(before, after)
+        self.assertEqual((without["status"], without["logcat"]["gap_reason"]), ("CLEAN", None))
+
+        at_diff = diff_fault_snapshots(before, after, signatures=[SYNTH_HANG_SIGS])
+        self.assertEqual(at_diff["status"], "FAULTS_DETECTED")
+        self.assertEqual(at_diff["signature_matches"]["counts_by_id"], {"synth_ring_hang": 1})
+        self.assertEqual(at_diff["domain_verdicts"]["synthcore"], "fault")
+
+        at_capture = diff_fault_snapshots(before, self._snap(self._long_run(), 400, signatures=[SYNTH_HANG_SIGS]))
+        self.assertEqual(at_capture["status"], "FAULTS_DETECTED")
+
+    def test_explicit_short_tail_is_a_gap_never_clean(self):
+        before = self._snap(self.BASE, 0)
+        diff = diff_fault_snapshots(before, self._snap(self._long_run(), 400, logcat_lines=400))
+        self.assertEqual((diff["status"], diff["clean"]), ("GAP_DETECTED", False))
+        self.assertEqual(diff["logcat"]["gap_reason"], "rolled_over")
+        self.assertEqual(diff["source_verdicts"]["logcat"], "unavailable")
+
+    def test_rollover_is_judged_per_buffer(self):
+        old_crash = ["--------- beginning of crash", _log_line(-90_000, "old entry")]
+        before = self._snap([*old_crash, *self.BASE], 0)
+        # `main` was evicted past "before"; the ancient `crash` line must not hide that.
+        rolled = self._snap([*old_crash, "--------- beginning of main", _log_line(30, "later")], 60)
+        self.assertEqual(diff_fault_snapshots(before, rolled)["status"], "GAP_DETECTED")
+        # A buffer that was present before and is now empty was cleared.
+        cleared = self._snap(self.BASE, 60)
+        self.assertEqual(diff_fault_snapshots(before, cleared)["logcat"]["gap_reason"], "rolled_over")
+        # Same oldest line on both sides: nothing was evicted, even just after a `logcat -c`.
+        fresh = ["--------- beginning of main", _log_line(0.4, "first line after clear")]
+        kept = diff_fault_snapshots(self._snap(fresh, 0), self._snap([*fresh, _log_line(30, "later")], 60))
+        self.assertEqual(kept["status"], "CLEAN")
+
+    def test_kernel_log_buffer_is_read_and_its_first_entry_is_not_a_rollover(self):
+        adb = FakeFaultsAdb()
+        capture_fault_snapshot(adb)
+        self.assertIn("kernel", adb.logcat_args[adb.logcat_args.index("-b") + 1].split(","))
+
+        before = self._snap(self.BASE, 0)
+        hang = ["--------- beginning of kernel", _log_line(5, SYNTH_HANG_MSG, tag="SynthCore")]
+        after = self._snap([*self.BASE, *hang, _log_line(6, "ok")], 10)
+        self.assertEqual(diff_fault_snapshots(before, after)["logcat"]["gap_reason"], None)
+        self.assertEqual(diff_fault_snapshots(before, after, signatures=[SYNTH_HANG_SIGS])["status"], "FAULTS_DETECTED")
+
+    def test_faults_before_the_window_are_not_new(self):
+        old_fault = [self.BASE[0], _log_line(-50, "FATAL EXCEPTION: main"), _log_line(-49, SYNTH_HANG_MSG, tag="SynthCore")]
+        # A short "before" tail never saw the old lines; the full "after" read does.
+        before = self._snap([*old_fault, _log_line(-1, "ready")], 0, logcat_lines=1)
+        after = self._snap([*old_fault, _log_line(-1, "ready"), _log_line(5, "ok")], 10)
+        self.assertEqual(diff_fault_snapshots(before, after, signatures=[SYNTH_HANG_SIGS])["status"], "CLEAN")
+
+    def test_old_matches_never_crowd_out_a_new_one(self):
+        noisy = [self.BASE[0], *(_log_line(-300 + i * 0.5, "SIGABRT") for i in range(500))]
+        diff = diff_fault_snapshots(
+            self._snap(noisy, 0), self._snap([*noisy, _log_line(5, "SIGSEGV")], 10)
+        )
+        self.assertEqual((diff["status"], diff["logcat"]["new_count"]), ("FAULTS_DETECTED", 1))
+
+    def test_unprovable_windows_are_gaps(self):
+        before = self._snap(self.BASE, 0)
+        ok = self._snap([*self.BASE, _log_line(5, "ok")], 10)
+        backwards = self._snap(self.BASE, -30)
+        self.assertEqual(diff_fault_snapshots(before, backwards)["logcat"]["gap_reason"], "clock_regression")
+
+        lost = {**ok, "logcat": {**ok["logcat"], "readable": False}}
+        self.assertEqual(diff_fault_snapshots(before, lost)["logcat"]["gap_reason"], "unavailable")
+
+        legacy = {**ok, "logcat": {k: v for k, v in ok["logcat"].items() if k not in ("buffers", "device_time_s")}}
+        self.assertEqual(diff_fault_snapshots(before, legacy)["logcat"]["gap_reason"], "no_coverage_record")
+
+    def test_late_signature_table_on_truncated_storage_is_a_gap(self):
+        before = self._snap(self.BASE, 0)
+        with mock.patch("phonelab.faults._MAX_LOGCAT_LINES", 1000):
+            late = self._snap(self._long_run(), 400)
+            recorded = self._snap(self._long_run(), 400, signatures=[SYNTH_HANG_SIGS])
+        self.assertEqual(len(late["logcat"]["lines"]), 1000)
+        diff = diff_fault_snapshots(before, late, signatures=[SYNTH_HANG_SIGS])
+        self.assertEqual((diff["status"], diff["logcat"]["gap_reason"]), ("GAP_DETECTED", "stored_lines_truncated"))
+        self.assertEqual(diff_fault_snapshots(before, recorded, signatures=[SYNTH_HANG_SIGS])["status"], "FAULTS_DETECTED")
+
+    def test_environment_dumps_are_neither_scanned_nor_stored(self):
+        dumps = [
+            "env: SYNTH_GPU_DEBUG=error PATH=/system/bin SYNTH_MODE=fast LANG=en",
+            "SYNTH_GPU_ON_ERROR=reset",
+            "starting with SYNTH_API_TOKEN=synthetic-value gpu error=0",
+        ]
+        before = self._snap(self.BASE, 0)
+        after = self._snap([*self.BASE, *(_log_line(5 + i, msg) for i, msg in enumerate(dumps))], 10)
+        self.assertNotIn("SYNTH_", json.dumps(after))
+        diff = diff_fault_snapshots(before, after)
+        self.assertEqual((diff["status"], diff["logcat"]["env_lines_excluded"]), ("CLEAN", 3))
+
+        # Register dumps and `key=value` fault lines look similar but must still be scanned.
+        for msg in ("gpu fault STATUS=0x1 ADDR=0x2 CTX=3 TTBR=0xff", "gpu error: FAULT_TYPE=translation"):
+            self.assertFalse(is_env_dump_line(_log_line(5, msg)), msg)
+            faulted = self._snap([*self.BASE, _log_line(5, msg)], 10)
+            self.assertEqual(diff_fault_snapshots(before, faulted)["status"], "FAULTS_DETECTED", msg)
+
+    def test_unclassified_dropbox_tags_warn_and_signatures_promote_them(self):
+        lines = [*self.BASE, _log_line(5, "ok")]
+        before = self._snap(self.BASE, 0)
+        after = self._snap(lines, 10)
+        after["dropbox"] = parse_dropbox(
+            "2026-12-13 12:00:05 SubsystemRestart (text, 10 bytes)\n2026-12-13 12:00:06 SubsystemRestart (text, 10 bytes)\n"
+        )
+        diff = diff_fault_snapshots(before, after)
+        self.assertEqual((diff["status"], diff["total_new_faults"]), ("CLEAN", 0))
+        self.assertEqual(diff["warnings"], [{"source": "dropbox", "tag": "SubsystemRestart", "count": 2}])
+
+        table = {"version": "1", "signatures": [{"id": "restart", "source": "dropbox", "pattern": "12:00:05 SubsystemRestart"}]}
+        promoted = diff_fault_snapshots(before, after, signatures=[table])
+        self.assertEqual(promoted["status"], "FAULTS_DETECTED")
+        self.assertEqual(promoted["warnings"][0]["count"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / "b.json", Path(tmp) / "a.json"]
+            for path, snap in zip(paths, (before, after)):
+                path.write_text(json.dumps(snap), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(["faults", "diff", *map(str, paths)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "status=CLEAN new_faults=0 gap=False warnings=SubsystemRestart:2")
+
+    def test_cli_out_file_keeps_full_window_and_stdout_stays_short(self):
+        adb = FakeFaultsAdb(logcat="\n".join(self._long_run()) + "\n", device_clock=_device_clock(400))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("phonelab.__main__.Adb") as mock_adb_cls:
+            mock_adb_cls.return_value.resolve.return_value = adb
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli_main(["faults", "snapshot", "--out", f"{tmp}/a.json", "--json"]), 0)
+            saved = json.loads(Path(tmp, "a.json").read_text(encoding="utf-8"))
+        shown = json.loads(out.getvalue())
+        self.assertEqual((len(saved["logcat"]["lines"]), saved["logcat"]["lines_dropped"]), (3003, 0))
+        self.assertEqual((len(shown["logcat"]["lines"]), shown["logcat"]["lines_dropped"]), (1000, 2003))
+
+    def test_check_gpu_text_prints_degraded(self):
+        for deny, expected in ((True, "degraded=True"), (False, "degraded=False")):
+            out = io.StringIO()
+            with mock.patch("phonelab.__main__.Adb") as mock_adb_cls, contextlib.redirect_stdout(out):
+                mock_adb_cls.return_value.resolve.return_value = FakeFaultsAdb(unrooted_deny=deny)
+                self.assertEqual(cli_main(["faults", "check-gpu", "--samples", "1"]), 0)
+            self.assertIn(expected, out.getvalue())
+            self.assertEqual("health not verified" in out.getvalue(), deny)
 
 
 class StuckGpuAndCliTests(unittest.TestCase):

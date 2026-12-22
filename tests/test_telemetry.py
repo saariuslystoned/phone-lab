@@ -13,13 +13,17 @@ from unittest import mock
 
 from phonelab.__main__ import build_parser, main as cli_main
 from phonelab.adb import AdbError, PNG_SIGNATURE
+from phonelab.faults import load_signature_tables
 from phonelab.telemetry import (
     INCIDENT_SCHEMA,
     TIMELINE_SCHEMA,
+    FaultMarkerScanner,
     IncidentCaptureManager,
     PresentRingTracker,
     StallWatchdog,
     SurfaceLayerDiscoverer,
+    TelemetryError,
+    _format_telemetry_human,
     capture_incident_bundle,
     classify_heuristic_hint,
     compute_poll_interval_s,
@@ -959,6 +963,74 @@ class IncidentBundleAndRedactionTests(unittest.TestCase):
             done = mgr.close(wait=True, timeout=5.0)
             self.assertEqual(len(done), 1)
             self.assertTrue(target.is_file())
+
+
+class FaultMarkerTests(unittest.TestCase):
+    TABLE = {
+        "version": "0.1.0",
+        "domain": "synthcore",
+        "signatures": [
+            {"id": "synth_ring_hang", "source": "logcat", "pattern": "SynthCore: ring \\d+ stopped"},
+            {"id": "synth_restart", "source": "dropbox", "pattern": "SubsystemRestart"},
+        ],
+    }
+
+    def _scanner(self) -> FaultMarkerScanner:
+        return FaultMarkerScanner(load_signature_tables([self.TABLE]), session_start_mono_ns=100_000_000_000)
+
+    def test_scanner_uses_log_time_coalesces_bursts_and_reports_gaps(self):
+        sc = self._scanner()
+        hang = "  1000  1001 E SynthCore: ring 3 stopped"
+        poll = f"99.000{hang}\n100.000  1  1 I App: start\n103.250{hang}\n103.300{hang} again\n109.000{hang}\n"
+        markers = sc.ingest(poll)
+        self.assertEqual([(m["monotonic_s"], m["count"]) for m in markers], [(3.25, 2), (9.0, 1)])
+        self.assertEqual(sc.ingest(poll), [])  # same tail re-read
+        self.assertEqual(sc.gaps, 0)
+        sc.ingest("150.000  1  1 I App: later\n")
+        self.assertEqual(sc.gaps, 1)
+
+    def test_scanner_needs_logcat_rules_and_a_session_clock(self):
+        dropbox_only = {**self.TABLE, "signatures": self.TABLE["signatures"][1:]}
+        with self.assertRaises(TelemetryError):
+            FaultMarkerScanner(load_signature_tables([dropbox_only]), session_start_mono_ns=1)
+        blind = FaultMarkerScanner(load_signature_tables([self.TABLE]), session_start_mono_ns=None)
+        self.assertEqual(blind.scan(ScriptedAdb(), timeout_s=1.0)["fault_scan"]["reason"], "no_session_clock")
+
+    def test_run_telemetry_writes_markers_and_nested_counters_to_timeline(self):
+        row = {
+            "v": 1, "seq": 1, "pid": 1000, "counter_epoch": "e1", "reporter_scope": "process", "device_id": None,
+            "mono_ns": 101_000_000_000, "compile_count": 0, "compile_ns": 0, "fence_wait_count": 0, "fence_wait_ns": 0,
+            "submit_count": 1, "present_count": 1, "alloc_requested_bytes": 0,
+            "synth_wait_buckets": {f"bucket_{i:02d}": i for i in range(70)},
+        }
+        payload = json.dumps(row, separators=(",", ":"))
+        self.assertGreater(len(payload), 1024)
+        adb = ScriptedAdb(layers=[LAYER_A], latency_by_layer={LAYER_A: _make_latency_text(16_666_666, [1_000_000_000])})
+
+        def hook(args, _timeout):
+            if args[0] == "logcat" and "-s" in args:
+                return f"101.000  1000  1001 I FreePVRStats: {payload}\n102.000  1000  1001 I FreePVRStats: {{cut\n"
+            if args[:3] == ("logcat", "-b", "crash,kernel,main,system"):
+                return "100.000  1  1 I App: start\n100.500  1000  1001 E SynthCore: ring 3 stopped\n"
+            return None
+
+        adb.on_shell_hook = hook
+        clock = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = run_telemetry(
+                adb, out_dir=tmp, package="com.example.demo", duration_s=2.0, no_screenshot=True,
+                enable_driver_stats=True, signatures=[self.TABLE], session_start_mono_ns=100_000_000_000,
+                time_fn=clock.monotonic, wall_time_fn=clock.time, sleep_fn=clock.sleep,
+            )
+            rows = [json.loads(ln) for ln in Path(tmp, "timeline.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertGreater(len(rows), 1)
+        markers = [m for r in rows for m in r["fault_markers"]]
+        self.assertEqual([(m["id"], m["monotonic_s"]) for m in markers], [("synth_ring_hang", 0.5)])
+        self.assertEqual(rows[0]["driver_stats"]["streams"][0]["nested_counters"], {"synth_wait_buckets": row["synth_wait_buckets"]})
+        self.assertEqual((summary["fault_markers"], summary["driver_stats_rejected_rows"]), (1, 1))
+        human = _format_telemetry_human(rows[0])
+        self.assertIn("drv_rejected=1", human)
+        self.assertIn("FAULT=synth_ring_hang@0.5s", human)
 
 
 class EndToEndReplayAndCliTests(unittest.TestCase):

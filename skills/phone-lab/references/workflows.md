@@ -118,6 +118,30 @@ python3 -P -m phonelab --device <alias> faults snapshot --out after.json --json
 python3 -P -m phonelab faults diff before.json after.json --json
 ```
 
+`faults diff` covers the whole window between the two snapshots, using device time:
+
+- `CLEAN` means the retained logcat reaches back to `before.json`. If a buffer rolled over, was
+  cleared, or was read with a short `--logcat-lines` tail, the result is `GAP_DETECTED` (exit `3`)
+  and `logcat.gap_reason` says why. Snapshots saved by older versions also report a gap.
+- `warnings` lists new dropbox tags that are not crashes, ANRs, or tombstones (for example a
+  subsystem restart). They never change the status by themselves.
+- Vendor hang patterns belong in a private JSON table, not in this repository. Pass it with
+  `--signatures <table>.json` on `snapshot` (best for long runs) or on `diff`.
+- Environment-variable dumps are skipped and never stored (`logcat.env_lines_excluded` counts them).
+  Snapshots still contain raw app logs: keep them private.
+- `faults check-gpu` prints `degraded=True` when no GPU state was readable; that is not a pass.
+
+To see faults on the telemetry timeline, pass the same table to `telemetry run`. Each `logcat` rule
+hit becomes a marker at the time the line was logged, and `telemetry stamp` puts it on the nearest
+frame. Dropbox times are not used because those entries are written late.
+
+```bash
+python3 -P -m phonelab --device <alias> telemetry run --driver-stats --signatures <table>.json --out <run-dir>
+python3 -P -m phonelab telemetry stamp --timeline <run-dir>/timeline.jsonl --frames-dir <frames> --out <stamped>
+```
+
+Driver rows that fail validation are counted in `driver_stats.dropped.rejected_rows`, by reason.
+
 See [`benchmark-recipe.md`](evidence-benchmarks.md) for the counterbalanced ABBA/BAAB evaluator and
 session receipt format (`phonelab.session-receipt.v1`).
 

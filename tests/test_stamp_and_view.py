@@ -216,6 +216,33 @@ class StampTests(unittest.TestCase):
             cli_res = json.loads(stdout.getvalue())
             self.assertEqual(cli_res["contact_sheet_sha256"], res1["contact_sheet_sha256"])
 
+    def test_fault_marker_lands_on_frame_nearest_its_log_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl_path = _write_fixture_timeline(root)
+            rows = [json.loads(ln) for ln in tl_path.read_text(encoding="utf-8").splitlines()]
+            # Observed by the second poll, but logged at t=0.1 s: it belongs to the first frame.
+            rows[1]["fault_markers"] = [
+                {"id": "synth_ring_hang", "monotonic_s": 0.1, "count": 1},
+                {"id": "synth_ring_hang", "monotonic_s": 500.0, "count": 1},
+            ]
+            rows[1]["driver_stats"]["dropped"]["rejected_rows"] = 3
+            tl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            frames = root / "frames"
+            frames.mkdir()
+            for idx, sidecar in enumerate(({"mono_ns": 100_000_000_000}, {"timestamp": 1_734_739_201.0}), start=1):
+                (frames / f"f{idx}.ppm").write_bytes(_make_synth_ppm_bytes())
+                (frames / f"f{idx}.ppm.json").write_text(json.dumps({"frame_index": idx, **sidecar}), encoding="utf-8")
+            res = stamp_frames_and_contact_sheet(
+                timeline_path=tl_path, frames_dir=frames, out_dir=root / "out", output_format="ppm"
+            )
+        first, second = res["frames"]
+        self.assertTrue(first["stamp_lines"][0].startswith("F1 FAULT=SYNTH_RING_HANG EP=1"))
+        self.assertEqual(second["fault_markers"], [])
+        self.assertNotIn("FAULT", second["stamp_lines"][0])
+        self.assertIn("DRV=OK REJ=3", second["stamp_lines"][1])
+        self.assertEqual([m["monotonic_s"] for m in res["unplaced_fault_markers"]], [500.0])
+
     @unittest.skipUnless(_HAS_PIL, "Pillow not installed")
     def test_png_byte_identical_restamping_with_pillow(self):
         from PIL import Image

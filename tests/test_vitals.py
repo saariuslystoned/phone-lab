@@ -189,7 +189,7 @@ class FakeVitalsAdb:
             self.brightness_mode = args[4]
             return ""
         if args[:2] == ("logcat", "-d"):
-            return "12-13 10:00:00.000  100  100 I Demo: ok\n"
+            return "2026-12-13 10:00:00.000 +0000  100  100 I Demo: ok\n"
         if args[:2] == ("dumpsys", "dropbox"):
             return "Drop box contents: 0 entries\n"
         if args[:2] == ("cat", "/proc/sys/kernel/random/boot_id"):

@@ -220,10 +220,47 @@ def join_frame_to_timeline(
     }
 
 
+def _frame_session_s(
+    sidecar: Mapping[str, Any], joined: Mapping[str, Any], header: Mapping[str, Any] | None
+) -> float | None:
+    """Seconds since session start for one frame, in the same domain as marker `monotonic_s`."""
+    start_ns = (header or {}).get("session_start_mono_ns")
+    if isinstance(sidecar.get("mono_ns"), int) and isinstance(start_ns, int):
+        return (sidecar["mono_ns"] - start_ns) / 1e9
+    if joined.get("join_clock") != "wall":
+        return _extract_record_mono_s(sidecar)
+    rec = joined.get("record") or {}
+    rec_mono, rec_wall = _extract_record_mono_s(rec), _extract_record_wall_s(rec)
+    frame_wall = _extract_record_wall_s(sidecar)
+    if rec_mono is None or rec_wall is None or frame_wall is None:
+        return None
+    return rec_mono + (frame_wall - rec_wall)
+
+
+def place_fault_markers(
+    frame_times_s: Sequence[float | None], timeline: Sequence[Mapping[str, Any]], *, max_delta_s: float
+) -> tuple[dict[int, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Assign each timeline fault marker to the frame nearest its logcat time; returns `(by_frame, unplaced)`."""
+    by_frame: dict[int, list[dict[str, Any]]] = {}
+    unplaced: list[dict[str, Any]] = []
+    for marker in (m for rec in timeline for m in rec.get("fault_markers") or []):
+        at_s = _extract_record_mono_s({"monotonic_s": marker.get("monotonic_s")})
+        nearest = min(
+            ((abs(t - at_s), i) for i, t in enumerate(frame_times_s) if t is not None and at_s is not None),
+            default=None,
+        )
+        if nearest is None or nearest[0] > max_delta_s:
+            unplaced.append(dict(marker))
+        else:
+            by_frame.setdefault(nearest[1], []).append(dict(marker))
+    return by_frame, unplaced
+
+
 def format_stamp_lines(
     frame_name: str,
     sidecar: Mapping[str, Any],
     joined: Mapping[str, Any],
+    fault_markers: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, str]:
     """Produce two crisp, deterministic telemetry lines for visual stamping."""
     rec = joined.get("record") or {}
@@ -235,6 +272,9 @@ def format_stamp_lines(
 
     frame_idx = sidecar.get("frame_index")
     label = f"F{frame_idx}" if isinstance(frame_idx, int) else frame_name[:12]
+
+    if fault_markers:
+        label += " FAULT=" + ",".join(dict.fromkeys(str(m.get("id")) for m in fault_markers))
 
     fps = pres.get("present_fps")
     p95 = pres.get("frame_time_p95_ms")
@@ -271,6 +311,9 @@ def format_stamp_lines(
         wd_s = "N/A"
 
     drv_s = "DRV=OK" if drv.get("status") == "available" else "DRV=N/A"
+    rejected = (drv.get("dropped") or {}).get("rejected_rows")
+    if rejected:
+        drv_s += f" REJ={rejected}"
     line2 = f"SOC={soc_s} RSS={rss_s} WD={wd_s} | {drv_s} ICD={var_s}:{sha_s}"
     return line1.upper(), line2.upper()
 
@@ -552,19 +595,25 @@ def stamp_frames_and_contact_sheet(
     stamped_blobs: list[bytes] = []
     entries: list[dict[str, Any]] = []
 
-    for fpath in frame_paths:
+    sidecars = [_load_sidecar_for_frame(p) for p in frame_paths]
+    joins = [join_frame_to_timeline(sc, timeline, header=header, max_delta_s=max_delta_s) for sc in sidecars]
+    faults_by_frame, unplaced_faults = place_fault_markers(
+        [_frame_session_s(sc, jn, header) for sc, jn in zip(sidecars, joins)], timeline, max_delta_s=max_delta_s
+    )
+
+    for idx, (fpath, sidecar, joined) in enumerate(zip(frame_paths, sidecars, joins)):
         raw = fpath.read_bytes()
-        sidecar = _load_sidecar_for_frame(fpath)
-        joined = join_frame_to_timeline(sidecar, timeline, header=header, max_delta_s=max_delta_s)
-        line1, line2 = format_stamp_lines(fpath.name, sidecar, joined)
+        frame_faults = faults_by_frame.get(idx, [])
+        line1, line2 = format_stamp_lines(fpath.name, sidecar, joined, frame_faults)
+        accent = {"accent_fg": (255, 90, 90)} if frame_faults else {}
 
         if fmt == "png":
-            stamped = stamp_frame_bytes_png(raw, line1, line2)
+            stamped = stamp_frame_bytes_png(raw, line1, line2, **accent)
             out_name = f"{fpath.stem}.png"
         else:
             if not raw.startswith(b"P6"):
                 raise ValueError(f"PPM backend requires P6 PPM input frame: {fpath.name}")
-            stamped = stamp_frame_bytes_ppm(raw, line1, line2)
+            stamped = stamp_frame_bytes_ppm(raw, line1, line2, **accent)
             out_name = f"{fpath.stem}.ppm"
 
         out_frame = stamped_frames_dir / out_name
@@ -581,6 +630,7 @@ def stamp_frames_and_contact_sheet(
             "matched": joined["matched"],
             "clock_uncertainty_ms": joined["clock_uncertainty_ms"],
             "package_metadata": joined["package_metadata"],
+            "fault_markers": frame_faults,
         }
         entries.append(entry)
         out_sidecar = stamped_frames_dir / f"{out_name}.json"
@@ -605,6 +655,7 @@ def stamp_frames_and_contact_sheet(
         "clock_uncertainty_ms": (header or {}).get("clock_uncertainty_ms"),
         "package_metadata": (header or {}).get("package_metadata"),
         "frames": entries,
+        "unplaced_fault_markers": unplaced_faults,
     }
     manifest_path = dest / "stamp-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
