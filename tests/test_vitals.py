@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -126,6 +127,12 @@ MemAvailable:    4096000 kB
 Buffers:          100000 kB
 Cached:          2000000 kB
 """
+
+
+def setUpModule():
+    # CLI calls without --lock-dir must not touch the live device-lock directory.
+    lock_dir = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"PHONELAB_LOCK_DIR": lock_dir}))
 
 
 class FakeVitalsAdb:

@@ -51,6 +51,11 @@ from phonelab.uiautomator import dump_uiautomator_tree
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def setUpModule():
+    # CLI subprocesses inherit this: never append to the live invocation log.
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"PHONELAB_METRICS_PATH": ""}))
+
+
 class _FakeAdb:
     def __init__(self, lock_key: str = "synth-lab", ps_out: str = "") -> None:
         self.lock_key = lock_key

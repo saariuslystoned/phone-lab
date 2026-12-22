@@ -6,11 +6,13 @@ import io
 import json
 import os
 import re
+import shlex
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -19,6 +21,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from phonelab.__main__ import main as cli_main
+from phonelab.adb import AdbError
+from phonelab.journal import list_journal_paths
 from phonelab.lock import (
     DEFAULT_BUSY_PROCESSES,
     LOCK_SCHEMA,
@@ -26,6 +30,7 @@ from phonelab.lock import (
     RECONCILE_SCHEMA,
     LockError,
     acquire_lock,
+    acquire_lock_with_wait,
     check_busy_processes,
     device_guard,
     device_lock_key,
@@ -37,8 +42,15 @@ from phonelab.lock import (
 )
 
 
+def setUpModule():
+    # CLI subprocesses inherit this: never append to the live invocation log.
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"PHONELAB_METRICS_PATH": ""}))
+
+
 class _FakeAdb:
-    def __init__(self, tag="pixel-10-pro-fold", model="Pixel 10 Pro Fold", ps_out="", device_codename="", lock_key=""):
+    def __init__(self, tag="pixel-10-pro-fold", model="Pixel 10 Pro Fold", ps_out="", device_codename="", lock_key="",
+                 adj=None):
+        self.adj = adj or {}
         self.tag = tag
         self.model = model
         self.device_codename = device_codename
@@ -50,6 +62,11 @@ class _FakeAdb:
     def shell(self, *args, timeout=15):
         if args[:2] == ("ps", "-A"):
             return self.ps_out
+        if args[0] == "cat" and args[1].endswith("/oom_score_adj"):
+            value = self.adj.get(args[1].split("/")[2], "")
+            if isinstance(value, Exception):
+                raise value
+            return value
         return ""
 
 
@@ -344,6 +361,110 @@ class GuardAndBusyTests(unittest.TestCase):
             # Lock acquired before busy check must be cleaned up on refusal
             self.assertFalse(lock_status("pixel-10-pro-fold", lock_dir=lock_dir)["locked"])
 
+    def test_lease_holder_is_not_blocked_by_idle_background_apps_only(self):
+        idle = "u0_a1 42 1 0 0 0 0 S com.example.winlator\n"
+        second = "u0_a2 43 1 0 0 0 0 S com.example.dolphin\n"
+        running = "u0_a1 42 1 0 0 0 0 R com.example.winlator\n"
+        compute = "shell 77 1 0 0 0 0 S llama-server\n"
+        cases = [
+            ("cached", idle, {"42": "900\n"}, None),
+            ("previous app", idle, {"42": "700\n"}, None),
+            ("foreground", idle, {"42": "0\n"}, "busy"),
+            ("foreground service", idle, {"42": "200\n"}, "busy"),
+            ("background service", idle, {"42": "800\n"}, "busy"),
+            ("running", running, {"42": "900\n"}, "busy"),
+            ("one of two active", idle + second, {"42": "900\n", "43": "0\n"}, "busy"),
+            ("same name, one active", idle + idle.replace("42", "44"), {"42": "900\n", "44": "0\n"}, "busy"),
+            ("compute", idle + compute, {"42": "900\n", "77": "900\n"}, "busy"),
+            ("unreadable", idle, {}, "busy"),
+            ("probe error", idle, {"42": AdbError("denied")}, "busy"),
+            ("unparseable row", "com.example.winlator\n", {}, "busy"),
+        ]
+        for name, ps_out, adj, reason in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                adb = _FakeAdb(ps_out=ps_out, adj=adj)
+                acquire_lock("pixel-10-pro-fold", owner="holder", lock_dir=tmp, track_pid=False)
+
+                def attempt(owner, command):
+                    try:
+                        with device_guard(adb, owner=owner, lock_dir=tmp, command=command):
+                            return None
+                    except LockError as exc:
+                        return exc.reason
+
+                for command in ("launch", "rm-staged", "bench"):
+                    self.assertEqual(attempt("holder", command), reason)
+                    self.assertEqual(attempt("other", command), "locked")
+                    self.assertEqual(attempt(None, command), "locked")
+
+    def test_idle_background_app_still_blocks_without_a_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adb = _FakeAdb(ps_out="u0_a1 42 1 0 0 0 0 S winlator\n", adj={"42": "900\n"})
+            with self.assertRaises(LockError) as ctx:
+                with device_guard(adb, owner="nobody", lock_dir=tmp, command="launch"):
+                    pass
+            self.assertEqual(ctx.exception.reason, "busy")
+
+
+class AcquireWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli_main(["lock", "acquire", "--device-key", "synth-lab", "--lock-dir", self.tmp, "--json", *args])
+        return rc, json.loads(out.getvalue())
+
+    def test_waiter_acquires_within_two_seconds_of_release_and_keeps_holder_journal(self):
+        acquire_lock("synth-lab", owner="first", lock_dir=self.tmp, session=True, journal_role="lab")
+        released = []
+
+        def release():
+            time.sleep(1.5)  # long enough for the poll interval to back off
+            self.assertEqual([j["status"] for _p, j in list_journal_paths(Path(self.tmp), "synth-lab")], ["open"])
+            released.append(time.monotonic())
+            release_lock("synth-lab", owner="first", lock_dir=self.tmp)
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            rc, payload = self.cli("--owner", "second", "--wait-timeout", "20")
+            acquired = time.monotonic()
+        finally:
+            thread.join()
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(payload["lock"]["owner"], "second")
+        self.assertEqual(len(released), 1)
+        self.assertLess(acquired - released[0], 2.0)
+
+    def test_refused_acquire_leaves_live_session_journal_open(self):
+        acquire_lock("synth-lab", owner="first", lock_dir=self.tmp, session=True, journal_role="lab")
+        rc, payload = self.cli("--owner", "second")
+        self.assertEqual((rc, payload["reason"]), (4, "locked"))
+        self.assertEqual([j["status"] for _p, j in list_journal_paths(Path(self.tmp), "synth-lab")], ["open"])
+
+    def test_wait_timeout_is_bounded_and_default_does_not_wait(self):
+        acquire_lock("synth-lab", owner="first", lock_dir=self.tmp)
+        with mock.patch("phonelab.lock.time.sleep") as sleep:
+            rc, payload = self.cli("--owner", "second")
+            sleep.assert_not_called()
+        self.assertEqual((rc, payload["reason"]), (4, "locked"))
+        rc, payload = self.cli("--owner", "second", "--wait-timeout", "0.2")
+        self.assertEqual((rc, payload["reason"], payload["retryable"]), (4, "timeout", True))
+        self.assertIn("first", payload["error"])
+        for bad in ("-1", "nan", "inf"):
+            rc, payload = self.cli("--owner", "second", f"--wait-timeout={bad}")
+            self.assertEqual((rc, payload["reason"]), (2, "invalid_timeout"))
+
+    def test_wait_surfaces_quarantine_immediately(self):
+        acquire_lock("synth-lab", owner="first", lock_dir=self.tmp, ttl_s=0.2)
+        t0 = time.monotonic()
+        with self.assertRaises(LockError) as ctx:
+            acquire_lock_with_wait("synth-lab", owner="second", lock_dir=self.tmp, wait_timeout_s=30)
+        self.assertEqual(ctx.exception.reason, "quarantined")
+        self.assertLess(time.monotonic() - t0, 10)
+
 
 class StaleHolderQuarantineAndReconcileTests(unittest.TestCase):
     def test_dead_holder_pid_transitions_to_quarantine_and_blocks_acquire(self):
@@ -516,15 +637,49 @@ class StaleHolderQuarantineAndReconcileTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_live.exception.reason, "active_holder")
 
-    def test_cli_lock_survives_acquire_process_exit(self):
+    def test_session_recipe_survives_a_new_shell_per_command(self):
         with tempfile.TemporaryDirectory() as tmp:
-            args = [sys.executable, "-m", "phonelab", "lock", "acquire", "--device-key", "test-device",
-                    "--lock-dir", tmp, "--owner", "driver", "--json"]
-            subprocess.run(args, check=True, capture_output=True)
-            status = lock_status("test-device", lock_dir=tmp)
+            def shell(command, *extra):
+                # `; exit $?` keeps sh as a real parent process that is dead by the next call.
+                argv = [sys.executable, "-m", "phonelab", "lock", command, "--device-key", "test-device",
+                        "--lock-dir", tmp, *extra, "--json"]
+                proc = subprocess.run(["sh", "-c", shlex.join(argv) + "; exit $?"], capture_output=True, text=True,
+                                      cwd=Path(__file__).resolve().parent.parent)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                return json.loads(proc.stdout)
+
+            owner = ("--owner", "driver")
+            lease = shell("acquire", "--session", *owner, "--ttl", "900")["lock"]
+            self.assertIsNone(lease["pid"])
+            self.assertIsNone(lease["process_start_token"])
+            self.assertIsNone(shell("renew", *owner, "--ttl", "900")["lock"]["pid"])
+            self.assertIsNone(shell("acquire", *owner, "--ttl", "900")["lock"]["pid"])
+            status = shell("status")
             self.assertTrue(status["locked"])
-            self.assertEqual(status["lock"]["pid"], os.getpid())
             self.assertFalse(status["quarantined"])
+            # The holder can drive an active UI app from any shell; other owners cannot.
+            adb = _FakeAdb(lock_key="test-device", ps_out="u0_a1 42 1 0 0 0 0 R winlator\n")
+            with device_guard(adb, owner="driver", lock_dir=tmp, command="tap"):
+                pass
+            with self.assertRaises(LockError) as ctx:
+                with device_guard(adb, owner="other", lock_dir=tmp, command="tap"):
+                    pass
+            self.assertEqual(ctx.exception.reason, "locked")
+            self.assertTrue(shell("release", *owner)["released"])
+
+    def test_cli_lock_without_pid_still_expires_into_quarantine(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            args = ["lock", "acquire", "--device-key", "test-device", "--lock-dir", tmp, "--owner", "driver"]
+            self.assertEqual(cli_main([*args, "--ttl", "0.05"]), 0)
+            time.sleep(0.1)
+            self.assertEqual(lock_status("test-device", lock_dir=tmp)["quarantine_reason"], "expired_holder")
+
+    def test_cli_process_start_token_requires_pid(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            rc = cli_main(["lock", "acquire", "--device-key", "test-device", "--lock-dir", tmp,
+                           "--process-start-token", "incarnation-1", "--json"])
+            self.assertEqual(rc, 2)
+            self.assertFalse(lock_status("test-device", lock_dir=tmp)["locked"])
 
     def test_cli_reacquire_keeps_explicit_holder(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
