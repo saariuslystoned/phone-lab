@@ -4,6 +4,22 @@ Concise recipes using typed `phonelab` commands only. See [`agent-guide.md`](age
 for the generated command catalog and [`session-journals.md`](session-journals.md) for lease
 and recovery guarantees.
 
+## Safety Contract
+
+Authoritative safety rules injected byte-identically into `skills/phone-lab/SKILL.md` and
+`AGENTS.md` by `tools/gen_agent_guide.py`.
+
+<!-- BEGIN:SAFETY_CONTRACT -->
+- `PL-SAFE-01`: **Authorization & role:** Ask when target or workload authority is missing. Unlisted devices default to `role: "personal"`; unknown roles fail closed (exit `3`). Destructive ops, provisioning, fastboot, and `lock run` child commands are `lab`-role only.
+- `PL-SAFE-02`: **Unambiguous selection:** Pass explicit `--device <alias>`, `--model <model>`, or `--serial <serial>` when multiple devices attach. Never implicitly select `emulator-*`, mix conflicting selectors, or log/commit real serials or local paths.
+- `PL-SAFE-03`: **Single-host leases:** Use `lock run` for bounded work and `lock acquire --session` (renew/release) for multi-turn ownership. Never bypass active leases or covered mutations with raw `adb`, expose tokens, or alter security settings/Play Protect/PIN keyguards.
+- `PL-SAFE-04`: **Journals & recovery:** Preserve owner edits and journal restoration bounds (never promise restoration of uncovered mutations). Stop on quarantine; inspect `lock status` and use `lock reconcile` after verifying idle state.
+- `PL-SAFE-05`: **Exit-20 handoffs:** On exit `20` (`WAIT_UNLOCK`, `WAIT_AUTH`, `WAIT_USB_REPLUG`, `WAIT_RSA`, `WAIT_SETUP_WIZARD`, `WAIT_RESTORE`), relay the exact reason and resume action, pause for the owner, and retry at most once after confirmation.
+- `PL-SAFE-06`: **Evidence & benchmarks:** Keep `claim`, `verdict`, and `evidence_tier` distinct. Never upgrade `unavailable`/inconclusive non-root evidence to `verified`. Comparative claims require session receipts and seeded ABBA/BAAB blocks (`< 2` valid blocks = `insufficient_data`, no winner).
+- `PL-SAFE-07`: **Clean-room boundary:** Never emit/commit real serials, IMEIs, MACs, LAN `IP:port`, alias maps, `/proc/<pid>/maps` dumps, user home paths, vendor blobs, proprietary captures, or private repo refs.
+<!-- END:SAFETY_CONTRACT -->
+
+<!-- BEGIN:SKILL_WORKFLOWS -->
 ## 1. Discover and Select a Device
 
 List attached ADB, fastboot, and configured pool devices with lock/quarantine state:
@@ -149,6 +165,7 @@ python3 -m phonelab lock reconcile --device <alias> --reason "verified idle afte
 `lock reconcile` recovers retained journals **before** clearing quarantine and preserves owner edits.
 If recovery is uncertain or the device is offline, it keeps the journal and quarantine intact and
 exits `20` (`WAIT_RESTORE`).
+<!-- END:SKILL_WORKFLOWS -->
 
 ## 10. Static Hygiene Checks
 

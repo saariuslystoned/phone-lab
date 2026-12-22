@@ -1,5 +1,6 @@
 # Durable Session Journals & Owner Handoffs
 
+<!-- BEGIN:SKILL_SESSIONS_HANDOFFS -->
 `phone-lab` coordinates device mutations cooperatively on the single host that owns the ADB transport. There is **no background daemon** and **no device-side dead-man timer**.
 
 ## Session Modes (D8)
@@ -39,3 +40,4 @@ Exit code `20` is reserved for structured owner handoffs requiring human action 
 | `WAIT_RESTORE` | Journal recovery is uncertain or incomplete; journal retained. |
 
 Every exit-20 handoff emits `handoff_code`, redacted `device` alias, `explanation`, and an idempotent `resume_instruction`.
+<!-- END:SKILL_SESSIONS_HANDOFFS -->
