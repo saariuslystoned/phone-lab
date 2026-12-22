@@ -1,4 +1,4 @@
-"""CLI: `python3 -m phonelab devices | connect | lock | inventory | vitals | bench | faults | telemetry | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | exec | inventory | vitals | bench | faults | telemetry | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
@@ -29,6 +29,7 @@ from .driving import (
     resolve_coordinates,
     tap_xy,
 )
+from .exec_cmd import handle_exec_cli, usage_error as exec_usage_error
 from .faults import handle_faults_cli, register_faults_cli
 from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_RESTORE, OwnerHandoff
 from .journal import list_unresolved_journals
@@ -304,6 +305,7 @@ def build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
     for lock_sub_name in ("status", "acquire", "renew", "release", "reconcile", "run"):
         register_typed_command(lck_sub, TYPED_SPECS_BY_PATH[("lock", lock_sub_name)], parents=[device])
 
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("exec",)], parents=[device])
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("inventory",)], parents=[device])
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("tree",)], parents=[device])
 
@@ -827,6 +829,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         else:
             if args.logical_id is None or args.target is None:
                 return _emit_error(args, "tap requires `<logical_id> <target>` or `--xy`/`--pct`", code=2)
+    if args.command == "exec":
+        problem = exec_usage_error(args)
+        if problem:
+            return _emit_error(args, problem, code=2, command="exec", reason="invalid_argument", retryable=False)
     if args.command == "cua" and not args.driver:
         return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
     if args.command == "trail":
@@ -850,6 +856,11 @@ def _dispatch(args: argparse.Namespace) -> int:
     device_dir = runs_root / tag
     registry = Registry(runs_root, tag)
 
+    if args.command == "exec":
+        try:
+            return handle_exec_cli(adb, args)
+        except AdbError as exc:
+            return _emit_error(args, str(exc), code=1, adb=adb, command="exec", reason="adb_error", retryable=False)
     if args.command == "inventory":
         displays = [to_json(d) for d in inventory(adb)]
         if args.json:

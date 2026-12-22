@@ -136,6 +136,35 @@ python3 -m phonelab faults diff before.json after.json --json
 See [`benchmark-recipe.md`](benchmark-recipe.md) for the counterbalanced ABBA/BAAB evaluator and
 session receipt format (`phonelab.session-receipt.v1`).
 
+### Bounded device commands (`exec`)
+
+Run any device shell command that could wedge the GPU or `adbd` through `exec`. It needs a lease you
+already hold and always returns:
+
+```bash
+python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
+  --renew-lease --json -- '<device shell script>'
+```
+
+- One argument after `--` is a device shell script; several arguments are one command, quoted verbatim.
+- The device sends SIGTERM at `--timeout` and SIGKILL `--kill-after` later; the host stops waiting at
+  `--timeout` + `--host-grace`. Failed side-channel probes end a wedged run in about 35 s by default.
+- Read `status` in the JSON result. A device command's own exit code passes through and can equal
+  any code below, so the process exit code alone is ambiguous.
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `ok` / `nonzero` | command's own | The command finished. |
+| `recovery_denied` | `3` | `--recover-reboot` on a device that is not explicitly `role: "lab"`; nothing ran. |
+| `lock_error` | `4` | No matching lease (nothing ran), or the lease was lost and the command was stopped. |
+| `timeout_killed` | `30` | `--timeout` expired; `timed_out_by` says which side stopped it. |
+| `stall_timeout` | `31` | No output for `--stall-timeout` seconds while the device still answered. |
+| `device_hung` | `32` | `--probe-failures` consecutive probes failed. |
+
+`--recover-reboot` reboots on `device_hung` only, and only when the exact serial is listed as
+`role: "lab"` in `pool.json`; the run still exits `32`, with the outcome in `recovery`. The `faults`
+snapshot has no baseline, so its entries can predate the command.
+
 ## 8. Structured Owner Handoffs (`exit 20`)
 
 Stop and surface exit `20` handoffs directly to the human owner instead of retrying blindly:

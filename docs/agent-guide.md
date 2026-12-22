@@ -6,8 +6,8 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 (schema `phonelab.cli-schema.v1`, result envelope `phonelab.result.v1`, invocation metrics `phonelab.invocation.v1`).
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
-Catalog summary: **46** commands (**16** typed, **30** compat).
-Describe fingerprint (SHA-256): `452fd3c80d1e45668fe0ee10925f93c07528ccf7e9fea558ddb07076917112b6`.
+Catalog summary: **47** commands (**17** typed, **30** compat).
+Describe fingerprint (SHA-256): `758e16ce59b214471fa102b16477fd535811cc54cb68e108e2249e9b12f8af04`.
 
 ## Safety Boundaries
 
@@ -38,6 +38,9 @@ Describe fingerprint (SHA-256): `452fd3c80d1e45668fe0ee10925f93c07528ccf7e9fea55
 | `3` | refused, assertion failure, stale ref, fault detected, or wedge detected |
 | `4` | lock contention, busy process, quarantine, or power/thermal gate |
 | `20` | reserved for structured owner handoffs (WAIT_UNLOCK, WAIT_AUTH, WAIT_USB_REPLUG, WAIT_RSA, WAIT_SETUP_WIZARD, WAIT_RESTORE) |
+| `30` | `exec`: device command exceeded --timeout and was killed (timeout_killed) |
+| `31` | `exec`: device command was silent past --stall-timeout and was killed (stall_timeout) |
+| `32` | `exec`: device stopped answering liveness probes (device_hung) |
 
 Reserved owner handoff exit code: `20`.
 
@@ -54,6 +57,7 @@ Reserved owner handoff exit code: `20`.
 | `dismiss-modals` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | detect and dismiss blocking system dialogs |
 | `double-tap` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | tap twice at the same pixel |
 | `drag` | `compat` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | drag from (x1,y1) to (x2,y2) via `input -d` |
+| `exec` | `typed` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4`, `30`, `31`, `32` | run a device shell command under a held lease with timeouts and a hang watchdog (accepts `--`) |
 | `fastboot` | `compat` | `control` | yes | yes | no | `0`, `1`, `2` | run a guarded fastboot operation on a lab device (accepts `--`) |
 | `faults check-gpu` | `compat` | `observation` | yes | no | no | `0`, `1`, `2`, `3` | run preflight GPU wedge detector |
 | `faults diff` | `compat` | `host_only` | no | no | no | `0`, `1`, `2`, `3` | diff two fault snapshot JSON files |
@@ -135,6 +139,25 @@ list attached devices (ADB, fastboot, and configured SSH pool).
 | `--adb-only` | `bool` | no | `false` | — | only query ADB (skip fastboot and configured SSH pool entries) |
 | `--pool-config` | `str` | no | — | — | override pool config path (default ~/.config/phonelab/pool.json) |
 | `--host` | `str` | no | — | — | override host tag attached to listed pool entries |
+
+### `exec`
+
+run a device shell command under a held lease with timeouts and a hang watchdog.
+
+| Argument | Kind | Required | Default | Choices | Help |
+| --- | --- | --- | --- | --- | --- |
+| `--timeout` | `float` | no | `120.0` | — | device-side limit in seconds before SIGTERM (default 120) |
+| `--kill-after` | `float` | no | `5.0` | — | seconds from device-side SIGTERM to SIGKILL (default 5) |
+| `--host-grace` | `float` | no | `15.0` | — | seconds past --timeout before the host adb process is killed (default 15) |
+| `--probe-interval` | `float` | no | `15.0` | — | seconds between side-channel liveness probes; 0 disables (default 15) |
+| `--probe-timeout` | `float` | no | `5.0` | — | limit in seconds for each liveness probe (default 5) |
+| `--probe-failures` | `int` | no | `2` | — | consecutive failed probes that mean device_hung (default 2) |
+| `--stall-timeout` | `float` | no | `0.0` | — | kill the command after this many seconds without output; 0 disables (default 0) |
+| `--renew-lease` | `bool` | no | `false` | — | keep the held lease renewed while the command runs |
+| `--capture-faults` | `bool` | no | `true` | — | add a bounded fault snapshot after a timeout, stall, or hang (default on) |
+| `--no-capture-faults` | `bool` | no | `true` | — | skip the fault snapshot |
+| `--recover-reboot` | `bool` | no | `false` | — | on device_hung, reboot and wait for boot; explicit role 'lab' devices only |
+| `<exec_cmd>` | `str` | no | — | — | device command after --; one argument is a shell script, several are quoted verbatim |
 
 ### `inventory`
 
