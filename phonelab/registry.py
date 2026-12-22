@@ -63,6 +63,9 @@ _ALLOWED_EVIDENCE_CLASSES = frozenset(
 
 _DISABLED_METRICS_VALUES = frozenset({"", "0", "false", "no", "none", "off"})
 
+# Per-command flag typos where the correct flag exists on the same command.
+_COMMON_FLAG_HINTS: dict[tuple[str, str], str] = {("faults snapshot", "--output"): "--out"}
+
 # Explicit hints for common observed mistakes; NEVER silently substituted.
 _COMMON_COMMAND_HINTS: dict[tuple[str, ...], tuple[str, str, str]] = {
     ("lock", "list"): ("unknown_subcommand", "lock status", "show lock state with `phonelab lock status`"),
@@ -120,6 +123,12 @@ _COMMON_COMMAND_HINTS: dict[tuple[str, ...], tuple[str, str, str]] = {
         "unknown_subcommand",
         "telemetry run",
         "run `phonelab telemetry run` (or `telemetry watch`)",
+    ),
+    ("status",): ("unknown_command", "lock status", "show lock state with `phonelab lock status`"),
+    ("check-gpu",): (
+        "unknown_command",
+        "faults check-gpu",
+        "`check-gpu` belongs under `faults`; run `phonelab faults check-gpu`",
     ),
     ("device",): ("unknown_command", "devices", "run `phonelab devices`"),
     ("screenshot",): ("unknown_command", "capture", "run `phonelab capture`"),
@@ -453,6 +462,13 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 help="lock TTL in seconds (default 1800)",
             ),
             ArgSpec(
+                dest="wait_timeout",
+                flags=("--wait-timeout",),
+                kind="float",
+                default=0.0,
+                help="bounded wait in seconds for another holder to release (default 0: fail immediately)",
+            ),
+            ArgSpec(
                 dest="session",
                 flags=("--session",),
                 kind="bool",
@@ -470,7 +486,7 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 dest="pid",
                 flags=("--pid",),
                 kind="int",
-                help="holder PID to monitor on this host (new locks default to parent PID)",
+                help="holder PID to monitor on this host (default: none; the lease lasts until release or TTL expiry)",
             ),
             ArgSpec(
                 dest="process_start_token",
@@ -1493,11 +1509,12 @@ def diagnose_parse_error(
     flag_locations = _collect_flag_locations(parser)
 
     # 1. Explicit curated hints (lock list, faults status, vitals check-gpu, etc.)
-    if pos in _COMMON_COMMAND_HINTS:
-        reason, suggestion, next_text = _COMMON_COMMAND_HINTS[pos]
+    hint_key = pos if pos in _COMMON_COMMAND_HINTS else pos[:1]
+    if hint_key in _COMMON_COMMAND_HINTS:
+        reason, suggestion, next_text = _COMMON_COMMAND_HINTS[hint_key]
         error_msg = (
             f"unknown subcommand {pos[1]!r} for {pos[0]!r}"
-            if len(pos) == 2
+            if len(hint_key) == 2
             else f"unknown command {pos[0]!r}"
         )
         return CliDiagnostic(
@@ -1516,6 +1533,16 @@ def diagnose_parse_error(
         bad_flags = [t.split("=", 1)[0] for t in bad_tokens if t.startswith("-")]
         if bad_flags:
             flag = bad_flags[0]
+            hinted = _COMMON_FLAG_HINTS.get((cmd_label or "", flag))
+            if hinted:
+                return CliDiagnostic(
+                    error=f"unknown flag {flag!r}",
+                    reason="unknown_flag",
+                    retryable=False,
+                    suggestion=hinted,
+                    next_action=f"use {hinted} with `phonelab {cmd_label}`",
+                    command=cmd_label,
+                )
             owners = [c for c in flag_locations.get(flag, []) if c != cmd_label]
             if owners:
                 shown = ", ".join(f"`{c}`" for c in owners[:3])

@@ -34,7 +34,7 @@ from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_RESTORE, OwnerHandoff
 from .journal import list_unresolved_journals
 from .lock import (
     LockError,
-    acquire_lock,
+    acquire_lock_with_wait,
     device_guard,
     device_lock_key,
     lock_status,
@@ -615,7 +615,18 @@ def _handle_lock(args: argparse.Namespace) -> int:
         if args.lock_command == "acquire":
             eff_owner = owner or f"phonelab-{os.getpid()}"
             is_session = bool(getattr(args, "session", False))
-            lock_info = acquire_lock(
+            start_token = getattr(args, "process_start_token", None)
+            if start_token and args.pid is None:
+                return _emit_error(
+                    args,
+                    "--process-start-token requires --pid",
+                    code=2,
+                    adb=adb,
+                    reason="usage_error",
+                    retryable=False,
+                    next_action="pass --pid for the process that --process-start-token identifies",
+                )
+            lock_info = acquire_lock_with_wait(
                 key,
                 owner=eff_owner,
                 ttl_s=args.ttl,
@@ -623,9 +634,10 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 command="lock acquire",
                 force=args.force,
                 pid=args.pid,
-                default_pid=os.getppid(),
+                track_pid=False,
+                wait_timeout_s=args.wait_timeout,
                 pool_host=pool_host or None,
-                process_start_token=getattr(args, "process_start_token", None),
+                process_start_token=start_token,
                 workload=getattr(args, "workload", None),
                 session=is_session,
                 adb=adb,

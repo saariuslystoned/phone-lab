@@ -263,7 +263,15 @@ class StructuredDiagnosticsTests(unittest.TestCase):
         self._assert_diag(["frobulate", "--json"], reason="unknown_command", suggestion=None)
         self._assert_diag(["devices", "list", "--json"], reason="unknown_subcommand", suggestion="devices")
 
+    def test_bare_status_and_check_gpu_suggest_full_command(self):
+        for argv in (["status"], ["status", "lab-alpha"], ["status", "--device", "lab-alpha"]):
+            self._assert_diag([*argv, "--json"], reason="unknown_command", suggestion="lock status")
+        for argv in (["check-gpu"], ["check-gpu", "--package", "com.example.app"]):
+            self._assert_diag([*argv, "--json"], reason="unknown_command", suggestion="faults check-gpu")
+
     def test_misplaced_and_unknown_flags(self):
+        for argv in (["--output", "snap.json"], ["--output=snap.json"]):
+            self._assert_diag(["faults", "snapshot", *argv, "--json"], reason="unknown_flag", suggestion="--out")
         self._assert_diag(["lock", "status", "--ttl", "60", "--json"], reason="misplaced_flag", suggestion="lock acquire")
         self._assert_diag(["devices", "--poool", "--json"], reason="unknown_flag", suggestion="--pool")
 

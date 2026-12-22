@@ -65,13 +65,19 @@ python3 -m phonelab trail replay my-trail.json --app com.example.app
 
 To drive a busy UI app, acquire a lock **before launching**, then pass the same
 `--owner` (alias `--lock-owner`) to `tap`, `double-tap`, `drag`, `swipe`, `key`,
-`dismiss-modals`, or `force-stop`. An owner name alone does not bypass the busy
-check. Compute jobs still block input, and file operations still require an
-idle device. New CLI locks track the
-parent process; use `--pid` for a longer-lived holder if the shell is temporary.
+`dismiss-modals`, or `force-stop`. An owner name without a live lease does not
+bypass the busy check. For every other guarded command, the lease holder is
+blocked by active UI apps but not by idle background ones. Compute jobs always
+block.
+
+A CLI lock tracks no process by default, so it outlives the shell that took it
+and ends on `release` or when `--ttl` expires (default 1800 s). Expiry
+quarantines the device, so run `lock renew` during long work. Pass `--pid` to
+quarantine as soon as a specific process dies. If another owner holds the
+device, `--wait-timeout S` waits up to `S` seconds for the release.
 
 ```bash
-phonelab lock acquire --owner ui-session
+phonelab lock acquire --owner ui-session --ttl 900 --wait-timeout 60
 phonelab stage-driver driver.zip --expected-sha256 "$SHA256" --owner ui-session
 phonelab launch com.example.app --owner ui-session
 phonelab double-tap 120 240 --interval-ms 80 --owner ui-session

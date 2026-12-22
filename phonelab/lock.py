@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import random
 import re
@@ -51,6 +52,7 @@ DEFAULT_TTL_S = 1800.0
 DEFAULT_SHORT_LEASE_TTL_S = 60.0
 DEFAULT_WAIT_TIMEOUT_S = 30.0
 DEFAULT_KILL_GRACE_S = 5.0
+ACQUIRE_POLL_MAX_S = 1.0
 
 ENV_LEASE_TOKEN = "PHONELAB_LEASE_TOKEN"
 ENV_LEASE_GENERATION = "PHONELAB_LEASE_GENERATION"
@@ -93,6 +95,9 @@ _SECRET_RECORD_KEYS = frozenset({"lease_token", "token", "token_sha256"})
 
 _UI_PROCESSES = ("dolphin", "winlator", "egggame")
 DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", *_UI_PROCESSES)
+# ActivityManager oom_score_adj bands for the previous app and cached apps. The 800s are left out: they mark
+# apps that still have a started service.
+_IDLE_APP_ADJ_BANDS = (range(700, 800), range(900, 1000))
 _UI_COMMANDS = {"tap", "double-tap", "drag", "swipe", "key", "dismiss-modals", "force-stop"}
 
 _KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -684,9 +689,12 @@ def is_session_owned_helper(
             return False
         return True
 
-    # Owner-name-only reuse requires matching owner AND matching live same-host session PID/PGID.
+    # Owner-name-only reuse requires matching owner AND matching live same-host session PID/PGID,
+    # except TTL-only leases (explicit `pid: null`), which have no process to match.
     if owner is None or existing_lock.get("owner") != owner:
         return False
+    if "pid" in existing_lock and holder_pid is None and holder_pgid is None:
+        return True
     if isinstance(holder_pid, int) and not isinstance(holder_pid, bool):
         if eff_pid == holder_pid or os.getppid() == holder_pid:
             return True
@@ -938,11 +946,11 @@ def _build_lock_payload(
     hb_iso = _iso_utc(now)
     eff_ttl = float(ttl_s)
     exp_epoch = now + eff_ttl
-    eff_pid = int(pid) if pid is not None else os.getpid()
+    eff_pid = int(pid) if pid is not None else None
     eff_host = host if host is not None else socket.gethostname()
     eff_authority = authority_host if authority_host is not None else eff_host
     eff_token = process_start_token
-    if eff_token is None and eff_host == socket.gethostname():
+    if eff_token is None and eff_pid is not None and eff_host == socket.gethostname():
         probe = token_probe or _get_process_start_token
         eff_token = probe(eff_pid)
     minutes_raw = eff_ttl / 60.0
@@ -1258,7 +1266,7 @@ def acquire_lock(
     command: str = "",
     force: bool = False,
     pid: int | None = None,
-    default_pid: int | None = None,
+    track_pid: bool = True,
     host: str | None = None,
     authority_host: str | None = None,
     pool_host: str | None = None,
@@ -1284,7 +1292,11 @@ def acquire_lock(
     process_stopper: Callable[..., Any] | None = None,
     file_remover: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Acquire or refresh a lease. `default_pid` applies only to new leases, not a refresh of a tracked holder."""
+    """Acquire or refresh a lease.
+
+    A new lease tracks `pid`, else this process. `track_pid=False` without `pid` records `pid: null`: the lease
+    then lasts until release or TTL expiry. A refresh keeps the existing holder unless `pid` is given.
+    """
     from .journal import (
         SESSION_TTL_GUIDANCE,
         list_journal_paths,
@@ -1337,7 +1349,13 @@ def acquire_lock(
             and existing_pre.get("owner") == owner
             and existing_pre.get("mode") == "session"
         )
-        if not same_live_session and list_journal_paths(resolved, key):
+        # A live lease still owns its journals; a refused caller must never finalize them.
+        live_holder = bool(
+            existing_pre is not None
+            and not force
+            and _detect_stale_reason(existing_pre, now=now_pre, token_probe=token_probe) is None
+        )
+        if not same_live_session and not live_holder and list_journal_paths(resolved, key):
             needs_recovery_check = True
     if needs_recovery_check:
         recover_device_journals(
@@ -1463,7 +1481,7 @@ def acquire_lock(
             now=now,
             command=command,
             heartbeat_seq=0,
-            pid=pid if pid is not None else default_pid,
+            pid=pid if pid is not None else (os.getpid() if track_pid else None),
             host=host,
             authority_host=eff_authority,
             process_start_token=process_start_token,
@@ -1496,6 +1514,44 @@ def acquire_lock(
         if session:
             ret["session_ttl_guidance"] = SESSION_TTL_GUIDANCE
         return ret
+
+
+def acquire_lock_with_wait(
+    device: str,
+    *,
+    owner: str,
+    wait_timeout_s: float = 0.0,
+    **acquire_kwargs: Any,
+) -> dict[str, Any]:
+    """`acquire_lock`, polling up to `wait_timeout_s` while another live lease holds the device.
+
+    Only `locked` contention is retried; quarantine, authority, and credential errors surface at once.
+    """
+    from .registry import note_lease_wait_ms
+
+    wait_s = float(wait_timeout_s)
+    if not math.isfinite(wait_s) or wait_s < 0:
+        raise LockError(
+            "wait_timeout_s must be finite and non-negative", reason="invalid_timeout", retryable=False, exit_code=2
+        )
+    t0 = time.monotonic()
+    delay = 0.05
+    try:
+        while True:
+            try:
+                return acquire_lock(device, owner=owner, **acquire_kwargs)
+            except LockError as exc:
+                if exc.reason != "locked" or wait_s == 0:
+                    raise
+                remaining = t0 + wait_s - time.monotonic()
+                if remaining <= 0:
+                    raise LockError(
+                        f"timed out after {wait_s:g}s: {exc}", reason="timeout", retryable=True
+                    ) from None
+            time.sleep(min(remaining, delay * random.uniform(0.8, 1.2)))
+            delay = min(ACQUIRE_POLL_MAX_S, delay * 1.5)
+    finally:
+        note_lease_wait_ms(int((time.monotonic() - t0) * 1000))
 
 
 def renew_lock(
@@ -1968,17 +2024,14 @@ def reconcile_lock(
         os.close(exec_fd)
 
 
-def check_busy_processes(
-    adb: Any,
-    patterns: Sequence[str] = DEFAULT_BUSY_PROCESSES,
-) -> list[str]:
-    """Return any busy process patterns currently running on the device (`ps -A`)."""
+def _busy_process_rows(adb: Any, patterns: Sequence[str]) -> list[tuple[str, list[str]]]:
+    """Return `(pattern, ps columns)` for every `ps -A` row matching a busy pattern."""
     if not patterns:
         return []
     output = adb.shell("ps", "-A")
     if not output:
         return []
-    matched: list[str] = []
+    matched: list[tuple[str, list[str]]] = []
     lowered_patterns = [(p, p.casefold()) for p in patterns if p]
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -1993,9 +2046,29 @@ def check_busy_processes(
             continue
         haystack = line.casefold()
         for pat, pat_low in lowered_patterns:
-            if pat_low in haystack and pat not in matched:
-                matched.append(pat)
+            if pat_low in haystack:
+                matched.append((pat, cols))
     return matched
+
+
+def check_busy_processes(
+    adb: Any,
+    patterns: Sequence[str] = DEFAULT_BUSY_PROCESSES,
+) -> list[str]:
+    """Return any busy process patterns currently running on the device (`ps -A`)."""
+    return list(dict.fromkeys(pat for pat, _cols in _busy_process_rows(adb, patterns)))
+
+
+def _is_idle_background_app(adb: Any, cols: Sequence[str]) -> bool:
+    """True only when a `ps -A` row is provably a non-running app in the background; unknown means False."""
+    # Frozen cached apps report `D` on newer kernels, so accept it alongside `S` and `T`.
+    if len(cols) < 4 or not cols[1].isdigit() or cols[-2] not in ("S", "D", "T"):
+        return False
+    try:
+        adj = int(adb.shell("cat", f"/proc/{cols[1]}/oom_score_adj").strip())
+    except (AdbError, ValueError):
+        return False
+    return any(adj in band for band in _IDLE_APP_ADJ_BANDS)
 
 
 def _pgid_is_alive(pgid: int) -> bool:
@@ -2704,7 +2777,8 @@ def device_guard(
     - Acquires an automatic short lease (`LOCK_EX` on `.<device>.exec.lock`) when unleased and releases
       it with ownership/token/generation verification on exit.
     - Re-checks monotonic generation under mutex before yielding.
-    - Exempts only demonstrably session-owned helper processes from busy guards.
+    - Exempts only demonstrably session-owned helper processes, and idle background UI apps when the
+      caller already holds the lease, from busy guards.
     """
     if no_lock:
         yield None
@@ -2854,6 +2928,7 @@ def device_guard(
                         command=command,
                         workload=workload,
                         phase=eff_phase,
+                        pid=os.getpid(),
                         mode=eff_mode,
                         require_credentials=True,
                         generation=new_gen,
@@ -2895,7 +2970,7 @@ def device_guard(
 
         if check_busy:
             try:
-                busy = check_busy_processes(adb, patterns=busy_patterns)
+                rows = _busy_process_rows(adb, busy_patterns)
             except AdbError as exc:
                 raise LockError(f"busy process check failed: {exc}", reason="busy_check_failed") from None
             # Exempt only demonstrably session-owned helper processes (never compute jobs or foreign callers).
@@ -2910,7 +2985,13 @@ def device_guard(
                     generation=eff_gen,
                 )
             ):
-                busy = [name for name in busy if name not in _UI_PROCESSES]
+                rows = [row for row in rows if row[0] not in _UI_PROCESSES]
+            elif not acquired_by_guard:
+                # The caller was admitted under an existing lease: leftover idle apps are not contention.
+                rows = [
+                    row for row in rows if row[0] not in _UI_PROCESSES or not _is_idle_background_app(adb, row[1])
+                ]
+            busy = list(dict.fromkeys(name for name, _cols in rows))
             if busy:
                 raise LockError(
                     f"device {key} is busy with running processes: {', '.join(busy)}",

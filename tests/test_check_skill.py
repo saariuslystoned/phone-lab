@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -43,6 +44,11 @@ from phonelab.registry import CliParseError, parse_cli  # noqa: E402
 from tools import check_skill, gen_agent_guide  # noqa: E402
 
 CORPUS_PATH = REPO_ROOT / "tests" / "fixtures" / "skill_routing_prompts.json"
+
+
+def setUpModule():
+    # CLI subprocesses inherit this: never append to the live invocation log.
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"PHONELAB_METRICS_PATH": ""}))
 
 
 def _copy_minimal_repo(dst: Path) -> None:

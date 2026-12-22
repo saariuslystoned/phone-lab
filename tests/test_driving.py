@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -47,6 +48,12 @@ AGENT_DISPLAY = Display(
     name="Cua agent", kind="virtual", logical_id=98, width=1080, height=1920,
     state="ON", owner="com.android.shell", status_bar_px=0, role="agent",
 )
+
+
+def setUpModule():
+    # CLI calls without --lock-dir must not touch the live device-lock directory.
+    lock_dir = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch.dict(os.environ, {"PHONELAB_LOCK_DIR": lock_dir}))
 
 
 class FakeAdb:
