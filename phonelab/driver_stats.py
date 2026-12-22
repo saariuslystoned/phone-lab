@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterable, Mapping
 DRIVER_STATS_TAG = "FreePVRStats"
 DRIVER_STATS_SCHEMA = "phonelab.driver_stats.v1"
 DRIVER_STATS_VERSION = 1
-DRIVER_STATS_MAX_BYTES = 1024
+DRIVER_STATS_MAX_BYTES = 4096
 DEFAULT_STREAM_STALE_MS = 3000.0
 CLOCK_DOMAIN = "CLOCK_MONOTONIC"
 
@@ -65,6 +65,9 @@ _LOGCAT_LINE_RE = re.compile(
 _LOGCAT_MONOTONIC_TS_RE = re.compile(r"^\s*(\d+)\.(\d{1,9})\s+\d+\s+\d+\s+[VDIWEFA]\s+")
 _EXPLICIT_MONO_RE = re.compile(r"(?:CLOCK_MONOTONIC|mono_ns)\s*=\s*(\d+)")
 _INT64_SENTINEL = (1 << 63) - 1
+# Reasons that mean "not a driver row", as opposed to a driver row the parser rejected.
+_NOT_A_ROW = ("wrong_tag", "empty", "log_divider")
+_MAX_REJECTED_SEEN = 4096
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -73,6 +76,12 @@ def _is_strict_int(val: Any) -> bool:
 
 def _is_strict_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _is_int_tree(val: Any) -> bool:
+    if isinstance(val, dict):
+        return all(_is_int_tree(v) for v in val.values())
+    return _is_strict_int(val)
 
 
 def _normalize_epoch(val: Any) -> str | None:
@@ -108,6 +117,8 @@ def extract_logcat_json_line(raw_line: str, *, tag: str = DRIVER_STATS_TAG) -> t
     stripped = raw_line.strip()
     if not stripped:
         return None, "empty"
+    if stripped.startswith("--------- "):
+        return None, "log_divider"
 
     if stripped.startswith("{"):
         payload = stripped
@@ -135,13 +146,15 @@ def parse_driver_stats_line(
     """Validate and parse one `FreePVRStats` Schema v1 line.
 
     Enforces:
-    - Single-line UTF-8 JSON object `<= 1024` bytes.
+    - Single-line UTF-8 JSON object `<= DRIVER_STATS_MAX_BYTES` bytes.
     - `v == 1`, `seq >= 1`, `pid >= 1`, non-empty `counter_epoch`.
     - `reporter_scope` in `("process", "device")`.
     - `device_id` is `null` for `"process"` scope and non-null for `"device"` scope.
     - `mono_ns >= 0` (`CLOCK_MONOTONIC` nanoseconds).
     - Cumulative counters are non-negative integers (never booleans or floats).
     - Optional `bptc_transcode_*` and in-flight / slow-op fields validated if present.
+    - Any other object whose values are all integers (at any depth) is carried through unchanged in
+      `nested_counters`; the parser does not interpret it.
     """
     payload, err = extract_logcat_json_line(raw_line, tag=tag)
     if payload is None:
@@ -252,10 +265,17 @@ def parse_driver_stats_line(
             "oldest_op_age_ms": oldest_op_age_ms,
             "slow_op_count": slow_op_count,
             "max_op_ms": max_op_ms,
+            "nested_counters": {k: val for k, val in obj.items() if isinstance(val, dict) and _is_int_tree(val)},
             "byte_len": len(payload.encode("utf-8")),
         },
         None,
     )
+
+
+def logcat_line_mono_ns(line: str) -> int | None:
+    """`CLOCK_MONOTONIC` nanoseconds of one `logcat -v monotonic` line, or None."""
+    m = _LOGCAT_MONOTONIC_TS_RE.match(line)
+    return int(m.group(1)) * 1_000_000_000 + int(m.group(2).ljust(9, "0")) if m else None
 
 
 def parse_device_monotonic_ns(text: str) -> int | None:
@@ -279,11 +299,8 @@ def parse_device_monotonic_ns(text: str) -> int | None:
             if val >= 0:
                 best_mono = val if best_mono is None else max(best_mono, val)
             continue
-        m_lc = _LOGCAT_MONOTONIC_TS_RE.match(line)
-        if m_lc:
-            sec = int(m_lc.group(1))
-            frac = m_lc.group(2).ljust(9, "0")[:9]
-            val = sec * 1_000_000_000 + int(frac)
+        val = logcat_line_mono_ns(line)
+        if val is not None:
             best_mono = val if best_mono is None else max(best_mono, val)
 
     if best_mono is not None:
@@ -462,6 +479,8 @@ class DriverStatsCorrelator:
         self.tag = tag
         self._lineages: dict[tuple[int, str, str | None], _LineageState] = {}
         self.parse_errors: dict[str, int] = {}
+        self.rejected_rows: int = 0
+        self._rejected_seen: dict[str, None] = {}
         self.pre_session_drops: int = 0
         self.retired_epoch_drops: int = 0
         self.duplicate_drops: int = 0
@@ -469,9 +488,18 @@ class DriverStatsCorrelator:
         self.total_sequence_gaps: int = 0
         self.total_accepted: int = 0
 
-    def _bump_error(self, reason: str) -> None:
-        if reason in ("wrong_tag", "empty"):
+    def _count_rejected(self, raw_line: str, reason: str) -> None:
+        """Count one rejected driver row once, even though polling re-reads the same log tail."""
+        key = str(raw_line)
+        if reason in _NOT_A_ROW or key in self._rejected_seen:
             return
+        line_ns = logcat_line_mono_ns(key)
+        if line_ns is not None and self.session_start_mono_ns is not None and line_ns < self.session_start_mono_ns:
+            return
+        self._rejected_seen[key] = None
+        if len(self._rejected_seen) > _MAX_REJECTED_SEEN:
+            del self._rejected_seen[next(iter(self._rejected_seen))]
+        self.rejected_rows += 1
         self.parse_errors[reason] = self.parse_errors.get(reason, 0) + 1
 
     def ingest_line(
@@ -484,7 +512,7 @@ class DriverStatsCorrelator:
         parsed, err = parse_driver_stats_line(raw_line, tag=self.tag)
         if parsed is None:
             reason = err or "parse_error"
-            self._bump_error(reason)
+            self._count_rejected(raw_line, reason)
             return {"accepted": False, "reason": reason}
         return self.ingest_record(parsed, host_mono_s=host_mono_s)
 
@@ -744,6 +772,7 @@ class DriverStatsCorrelator:
             "duplicate": self.duplicate_drops,
             "out_of_order": self.out_of_order_drops,
             "sequence_gaps": self.total_sequence_gaps,
+            "rejected_rows": self.rejected_rows,
             "parse_errors": dict(self.parse_errors),
         }
 
@@ -755,10 +784,14 @@ class DriverStatsCorrelator:
                 "session_start_mono_ns": self.session_start_mono_ns,
                 "clock_uncertainty_ms": self.clock_uncertainty_ms,
                 "status": "unavailable",
-                "reason": "absent",
+                "reason": "all_rows_rejected" if self.rejected_rows else "absent",
                 "streams": [],
                 "dropped": dropped_summary,
-                "note": "absent driver tag means telemetry unavailable, not a driver hang",
+                "note": (
+                    "driver rows were present but every one was rejected; see dropped.parse_errors"
+                    if self.rejected_rows
+                    else "absent driver tag means telemetry unavailable, not a driver hang"
+                ),
             }
 
         streams: list[dict[str, Any]] = []
@@ -803,6 +836,7 @@ class DriverStatsCorrelator:
                     "elapsed_s": st.last_elapsed_s,
                     "delta_basis": st.last_delta_basis,
                     "counters": dict(st.last_counters) if not stale else None,
+                    "nested_counters": (rec.get("nested_counters") or {}) if not stale else None,
                     "deltas": dict(st.last_deltas) if (not stale and st.last_deltas is not None) else None,
                     "rates": dict(st.last_rates) if (not stale and st.last_rates is not None) else None,
                     "inflight": (

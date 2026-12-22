@@ -148,9 +148,10 @@ class DriverStatsParserTests(unittest.TestCase):
         self.assertIsNone(rec)
         self.assertEqual(err, "missing_counter_epoch")
 
-        # Oversized payload (> 1024 bytes)
+        # Oversized payload (> 4096 bytes)
+        self.assertEqual(DRIVER_STATS_MAX_BYTES, 4096)
         huge = json.loads(_make_payload())
-        huge["oldest_op_type"] = "x" * 1100
+        huge["oldest_op_type"] = "x" * 4100
         rec, err = parse_driver_stats_line(json.dumps(huge))
         self.assertIsNone(rec)
         self.assertEqual(err, "payload_too_large")
@@ -170,6 +171,38 @@ class DriverStatsParserTests(unittest.TestCase):
         rec, err = parse_driver_stats_line(_make_payload() + "\nextra")
         self.assertIsNone(rec)
         self.assertEqual(err, "multiline_payload")
+
+    def test_large_row_keeps_nested_integer_counters_unchanged(self):
+        nested = {
+            "synth_wait_buckets": {f"bucket_{i:02d}": i * 1000 for i in range(40)},
+            "synth_reasons": {"alpha": 3, "beta": {"inner": 0}},
+        }
+        row = {**json.loads(_make_payload(submit_count=5)), **nested, "synth_mixed": {"n": 1, "label": "x"}}
+        payload = json.dumps(row, separators=(",", ":"))
+        self.assertTrue(1024 < len(payload) < 4096)
+        rec, err = parse_driver_stats_line(payload)
+        self.assertIsNone(err)
+        assert rec is not None
+        self.assertEqual(rec["nested_counters"], nested)
+        corr = DriverStatsCorrelator()
+        self.assertTrue(corr.ingest_line(payload)["accepted"])
+        self.assertEqual(corr.snapshot()["streams"][0]["nested_counters"], nested)
+
+    def test_rejected_rows_are_counted_once_and_not_reported_as_absent(self):
+        corr = DriverStatsCorrelator(session_start_mono_ns=10_000_000_000)
+        poll = [
+            "--------- beginning of main",
+            f"9.000000  1  2 I {DRIVER_STATS_TAG}: {{truncated before the session",
+            f"11.000000  1  2 I {DRIVER_STATS_TAG}: {{truncated",
+            f"12.000000  1  2 I {DRIVER_STATS_TAG}: {_make_payload(v=2)}",
+            "12.500000  1  2 I OtherTag: hello",
+        ]
+        corr.ingest_lines(poll)
+        corr.ingest_lines(poll)  # polling re-reads the same tail
+        snap = corr.snapshot()
+        self.assertEqual(snap["dropped"]["rejected_rows"], 2)
+        self.assertEqual(snap["dropped"]["parse_errors"], {"invalid_json": 1, "unsupported_version": 1})
+        self.assertEqual(snap["reason"], "all_rows_rejected")
 
     def test_monotonic_clock_probe_uses_clock_monotonic_never_proc_uptime(self):
         self.assertEqual(parse_device_monotonic_ns("1234.567890  100  101 I Test: hello\n"), 1_234_567_890_000)

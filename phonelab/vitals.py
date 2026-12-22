@@ -1386,7 +1386,7 @@ def _run_bench_body(
                 f"GPU preflight wedge detected: {', '.join(gpu_preflight.get('reasons', []))}",
                 exit_code=3,
             )
-        before_faults = capture_fault_snapshot(adb)
+        before_faults = capture_fault_snapshot(adb, logcat_lines=None)
 
     stop_evt = threading.Event()
     sample_lock = threading.Lock()
@@ -1443,7 +1443,7 @@ def _run_bench_body(
     summary = summarize_vitals(samples)
     fault_diff = None
     if not getattr(args, "no_preflight_faults", False) and before_faults is not None:
-        after_faults = capture_fault_snapshot(adb)
+        after_faults = capture_fault_snapshot(adb, logcat_lines=None)
         fault_diff = diff_fault_snapshots(before_faults, after_faults)
 
     if getattr(args, "run_dir", None):

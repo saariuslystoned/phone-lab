@@ -7,7 +7,7 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **47** commands (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `5ee899edb5fbaa3a978d1f4520d201725fd5cc80abde43f68f085ded53fa93d0`.
+Describe fingerprint (SHA-256): `b4174a0937351ff2a2e5c81f6bb2b788d3f5bec8c09aaa47deb9d8c2edd03195`.
 
 ## Safety Boundaries
 

@@ -4,7 +4,7 @@
 
 Schema: `phonelab.cli-schema.v1` | Result: `phonelab.result.v1` | Metrics: `phonelab.invocation.v1`.
 Commands: **47** (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `5ee899edb5fbaa3a978d1f4520d201725fd5cc80abde43f68f085ded53fa93d0`.
+Describe fingerprint (SHA-256): `b4174a0937351ff2a2e5c81f6bb2b788d3f5bec8c09aaa47deb9d8c2edd03195`.
 
 Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 

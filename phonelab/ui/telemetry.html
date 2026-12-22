@@ -181,6 +181,7 @@
       <div class="metric"><div class="label">Incidents</div><div class="val" id="m-inc">0</div></div>
     </div>
     <div class="table-wrap" id="incidents-box" style="margin-top:8px"></div>
+    <div class="table-wrap" id="faults-box" style="margin-top:8px"></div>
     <div class="note">Incidents record neutral no-present evidence and heuristic hints, never definitive GPU hang verdicts.</div>
   </section>
 
@@ -198,7 +199,7 @@
   const fmt = (v, suffix = "", digits = 1) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) + suffix : "N/A");
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-  function renderSpark(svgId, values, color) {
+  function renderSpark(svgId, values, color, marks = []) {
     const svg = $(svgId);
     const nums = values.filter((v) => typeof v === "number" && Number.isFinite(v));
     if (!nums.length) {
@@ -215,9 +216,22 @@
       const y = 58 - ((v - min) / (max - min)) * 50;
       pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
     });
-    svg.innerHTML = pts.length
+    const ticks = marks.map((i) => {
+      const x = ((i / n) * 320).toFixed(1);
+      return `<line x1="${x}" x2="${x}" y1="0" y2="64" stroke="#ff5a5a" stroke-width="2" />`;
+    }).join("");
+    svg.innerHTML = ticks + (pts.length
       ? `<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.join(" ")}" />`
-      : "";
+      : "");
+  }
+
+  // Index of the record nearest a marker's own logcat time (not the record that carried it).
+  function nearestRecord(marker) {
+    let best = 0;
+    state.records.forEach((r, i) => {
+      if (Math.abs(r.monotonic_s - marker.monotonic_s) < Math.abs(state.records[best].monotonic_s - marker.monotonic_s)) best = i;
+    });
+    return best;
   }
 
   function setPill(id, text, cls = "") {
@@ -263,7 +277,8 @@
     $("pres-note").textContent = pres.ring_truncated
       ? "WARNING: SurfaceFlinger latency ring truncated between polls."
       : "Presentation cadence only (not GPU utilization or GPU execution time).";
-    renderSpark("spark-fps", state.records.map((r) => (r.presentation || {}).present_fps), "#5aa0ff");
+    const faults = state.records.flatMap((r) => r.fault_markers || []);
+    renderSpark("spark-fps", state.records.map((r) => (r.presentation || {}).present_fps), "#5aa0ff", faults.map(nearestRecord));
 
     const th = rec.thermals || {};
     const mem = rec.memory || {};
@@ -299,11 +314,26 @@
         + `</tbody></table>`;
     }
 
+    const scan = rec.fault_scan;
+    $("faults-box").innerHTML = !scan ? "" : (faults.length
+      ? `<table><thead><tr><th>Fault</th><th>Logcat t</th><th>Severity</th><th>Lines</th><th>First line</th></tr></thead><tbody>`
+        + faults.map((m) =>
+          `<tr><td>${esc(m.id)}</td><td>${fmt(m.monotonic_s, "s", 3)}</td><td>${esc(m.severity)}</td><td>${esc(m.count)}</td><td>${esc(m.line)}</td></tr>`
+        ).join("") + `</tbody></table>`
+      : `<div class="empty">No signature fault markers.</div>`)
+      + (scan.status !== "available" ? `<div class="note">Fault scan unavailable: ${esc(scan.reason)}</div>` : "")
+      + (scan.gaps ? `<div class="note">Fault scan missed log lines ${esc(scan.gaps)} time(s): absence of a marker is not proof of no fault.</div>` : "");
+
     const drv = rec.driver_stats || {};
+    const drp = drv.dropped || {};
+    const rejected = drp.rejected_rows
+      ? `Rejected rows: ${drp.rejected_rows} (${Object.entries(drp.parse_errors || {}).map(([k, v]) => `${k}=${v}`).join(" ")}). `
+      : "";
     const streams = Array.isArray(drv.streams) ? drv.streams : [];
     if (drv.status !== "available" && !streams.length) {
       setPill("drv-status", drv.reason || "unavailable", "warn");
       $("drv-box").innerHTML = `<div class="empty">UNAVAILABLE (${esc(drv.reason || "absent")}) — absent driver tag does not imply driver hang.</div>`;
+      $("drv-note").textContent = `${rejected}${drv.note || "Absent driver tag means telemetry unavailable, not a driver hang."}`;
     } else {
       setPill("drv-status", drv.status || "unavailable", drv.status === "available" ? "ok" : "warn");
       const rows = streams.map((s) => {
@@ -322,14 +352,15 @@
           <td>${esc(c.fence_wait_count ?? "N/A")}</td>
           <td>${esc(c.alloc_requested_bytes ?? "N/A")}</td>
           <td>${esc(inf.oldest_op_type ?? "none")} (${esc(inf.oldest_op_age_ms ?? "N/A")}ms)</td>
-        </tr>`;
+        </tr>` + Object.entries(s.nested_counters || {}).map(([k, v]) =>
+          `<tr><td>↳ ${esc(k)}</td><td colspan="11" style="white-space:normal">${esc(JSON.stringify(v))}</td></tr>`
+        ).join("");
       }).join("");
       $("drv-box").innerHTML = `<table><thead><tr>
         <th>Lineage</th><th>Epoch</th><th>Attach</th><th>Status</th><th>Seq</th><th>Gaps</th>
         <th>Submits</th><th>Presents</th><th>Compiles</th><th>FenceWaits</th><th>AllocReq(B)</th><th>Oldest Inflight</th>
       </tr></thead><tbody>${rows}</tbody></table>`;
-      const drp = drv.dropped || {};
-      $("drv-note").textContent = `Drops: pre_session=${drp.pre_session ?? 0} retired_epoch=${drp.retired_epoch ?? 0} duplicate=${drp.duplicate ?? 0} ooo=${drp.out_of_order ?? 0} gaps=${drp.sequence_gaps ?? 0}`;
+      $("drv-note").textContent = `${rejected}Drops: pre_session=${drp.pre_session ?? 0} retired_epoch=${drp.retired_epoch ?? 0} duplicate=${drp.duplicate ?? 0} ooo=${drp.out_of_order ?? 0} gaps=${drp.sequence_gaps ?? 0}`;
     }
   }
 

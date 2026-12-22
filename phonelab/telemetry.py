@@ -22,8 +22,10 @@ from .driver_stats import (
     DRIVER_STATS_TAG,
     DriverStatsCorrelator,
     build_package_metadata,
+    logcat_line_mono_ns,
     read_session_start_mono_ns,
 )
+from .faults import LOGCAT_FAULT_BUFFERS, FaultsError, is_env_dump_line, load_signature_tables
 from .vitals import (
     _INT64_SENTINEL,
     _SHELL_META_RE,
@@ -51,6 +53,8 @@ DEFAULT_PRECEDING_WINDOW = 30
 _MAX_DISCOVERY_CANDIDATES = 8
 _MAX_TIMELINE_THREADS = 16
 _MAX_RAW_LATENCY_CHARS = 16_384
+_FAULT_SCAN_TAIL_LINES = 2000
+_FAULT_BURST_NS = 1_000_000_000
 
 LAYER_STATUSES = ("active", "manual", "ambiguous", "unavailable")
 HEURISTIC_HINTS = (
@@ -1825,6 +1829,77 @@ class IncidentCaptureManager:
             return list(self._errors)
 
 
+class FaultMarkerScanner:
+    """Turn signature-table hits in `logcat -v monotonic` output into timeline fault markers.
+
+    A marker carries the time the line was logged. Dropbox entries are deliberately not a source:
+    they are written long after the fault, which would blame the wrong frame.
+    """
+
+    def __init__(self, tables: Sequence[dict[str, Any]], *, session_start_mono_ns: int | None) -> None:
+        self.rules = [rule for t in tables for rule in t["rules"] if rule["source"] == "logcat"]
+        if not self.rules:
+            raise TelemetryError("signature tables contain no 'logcat' rules to place on the timeline")
+        self.session_start_mono_ns = session_start_mono_ns
+        self.newest_ns = session_start_mono_ns
+        self.gaps = 0
+        self.total = 0
+        self._seen: set[tuple[str, int, str]] = set()
+
+    def scan(self, adb: Any, *, timeout_s: float) -> dict[str, Any]:
+        """Poll the log tail once; returns `{"fault_markers": [...], "fault_scan": {...}}`."""
+        if self.session_start_mono_ns is None:
+            return self._result([], "unavailable", "no_session_clock")
+        ok, raw, _ = _run_shell(
+            adb, "logcat", "-b", LOGCAT_FAULT_BUFFERS, "-v", "monotonic", "-d", "-t", str(_FAULT_SCAN_TAIL_LINES),
+            timeout=timeout_s,
+        )
+        if not ok:
+            return self._result([], "unavailable", "logcat_failed")
+        return self._result(self.ingest(raw, adb=adb), "available", None)
+
+    def _result(self, markers: list[dict[str, Any]], status: str, reason: str | None) -> dict[str, Any]:
+        return {"fault_markers": markers, "fault_scan": {"status": status, "reason": reason, "gaps": self.gaps}}
+
+    def ingest(self, text: str, *, adb: Any = None) -> list[dict[str, Any]]:
+        start_ns = self.session_start_mono_ns or 0
+        rows = [(ns, ln.strip()) for ln in text.splitlines() if (ns := logcat_line_mono_ns(ln)) is not None]
+        if not rows:
+            return []
+        oldest_ns = min(ns for ns, _ in rows)
+        if self.newest_ns is not None and oldest_ns > self.newest_ns:
+            self.gaps += 1  # lines were logged and evicted from the tail between two polls
+        self.newest_ns = max(self.newest_ns or 0, max(ns for ns, _ in rows))
+        self._seen = {k for k in self._seen if k[1] >= oldest_ns}
+
+        markers: list[dict[str, Any]] = []
+        for rule in self.rules:
+            current: dict[str, Any] | None = None
+            last_ns = 0
+            for ns, line in rows:
+                key = (rule["id"], ns, line)
+                if ns < start_ns or key in self._seen or is_env_dump_line(line) or not rule["compiled"].search(line):
+                    continue
+                self._seen.add(key)
+                if current is not None and ns - last_ns <= _FAULT_BURST_NS:
+                    current["count"] += 1  # one fault often dumps many matching lines
+                else:
+                    current = {
+                        "id": rule["id"],
+                        "domain": rule["domain"],
+                        "severity": rule["severity"],
+                        "source": "logcat",
+                        "mono_ns": ns,
+                        "monotonic_s": round((ns - start_ns) / 1e9, 3),
+                        "count": 1,
+                        "line": redact_text(line, adb),
+                    }
+                    markers.append(current)
+                last_ns = ns
+        self.total += len(markers)
+        return sorted(markers, key=lambda m: m["mono_ns"])
+
+
 # ---------------------------------------------------------------------------
 # Main Telemetry Session (~1 Hz timeline + refresh-scaled acquisition polling)
 # ---------------------------------------------------------------------------
@@ -1909,10 +1984,18 @@ def _format_telemetry_human(rec: dict[str, Any]) -> str:
             else f"never_presented={wd.get('never_presented_s')}s"
         )
     )
+    extra = ""
+    rejected = ((rec.get("driver_stats") or {}).get("dropped") or {}).get("rejected_rows")
+    if rejected:
+        extra += f" drv_rejected={rejected}"
+    if (scan := rec.get("fault_scan")) and (scan["status"] != "available" or scan["gaps"]):
+        extra += f" fault_scan={scan['reason'] or 'gaps:' + str(scan['gaps'])}"
+    if rec.get("fault_markers"):
+        extra += " FAULT=" + ",".join(f"{m['id']}@{m['monotonic_s']}s" for m in rec["fault_markers"])
     return (
         f"ep={rec.get('measurement_epoch')} pkg={rec.get('package') or '?'} "
         f"layer={rec.get('layer_status')} fps={fps_s} new={new_s} p95={p95_s} "
-        f"rss={rss_s} wd={wd_s}"
+        f"rss={rss_s} wd={wd_s}{extra}"
     )
 
 
@@ -1937,6 +2020,7 @@ def run_telemetry(
     session_start_mono_ns: int | None = None,
     clock_uncertainty_ms: float | None = None,
     enable_driver_stats: bool = False,
+    signatures: Sequence[str | Path | dict[str, Any]] | None = None,
     time_fn: Callable[[], float] = time.monotonic,
     wall_time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1952,6 +2036,7 @@ def run_telemetry(
         raise TelemetryError("stall_sec must be > 0")
     if stall_followup_sec is not None and stall_followup_sec <= 0:
         raise TelemetryError("stall_followup_sec must be > 0")
+    sig_tables = load_signature_tables(signatures)
 
     dest_dir = Path(out_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1960,7 +2045,7 @@ def run_telemetry(
     correlator = driver_stats_correlator
     eff_start_mono_ns = session_start_mono_ns
     eff_clock_unc_ms = clock_uncertainty_ms
-    if (enable_driver_stats or correlator is not None) and eff_start_mono_ns is None:
+    if (enable_driver_stats or correlator is not None or sig_tables) and eff_start_mono_ns is None:
         clock_probe = read_session_start_mono_ns(adb, timeout_s=cmd_timeout_s, time_fn=time_fn)
         eff_start_mono_ns = clock_probe["session_start_mono_ns"]
         if eff_clock_unc_ms is None:
@@ -1970,6 +2055,7 @@ def run_telemetry(
             session_start_mono_ns=eff_start_mono_ns,
             clock_uncertainty_ms=eff_clock_unc_ms,
         )
+    fault_scanner = FaultMarkerScanner(sig_tables, session_start_mono_ns=eff_start_mono_ns) if sig_tables else None
 
     if (
         package_metadata is not None
@@ -2196,6 +2282,8 @@ def run_telemetry(
                     record["driver_stats"] = drv_snap
                     if eff_clock_unc_ms is not None:
                         record["clock_uncertainty_ms"] = eff_clock_unc_ms
+                if fault_scanner is not None:
+                    record.update(redact_obj(fault_scanner.scan(adb, timeout_s=cmd_timeout_s), adb))
                 if package_metadata is not None:
                     record["package_metadata"] = redact_obj(package_metadata, adb)
 
@@ -2262,6 +2350,8 @@ def run_telemetry(
             "incidents_triggered": len(incident_paths),
             "incident_bundles": [c["bundle_path"] for c in completed_incidents],
             "incident_errors": incidents.errors,
+            "driver_stats_rejected_rows": correlator.rejected_rows if correlator is not None else None,
+            "fault_markers": fault_scanner.total if fault_scanner is not None else None,
         },
         adb,
     )
@@ -2307,6 +2397,13 @@ def _add_telemetry_run_flags(parser: argparse.ArgumentParser) -> None:
         "--driver-stats",
         action="store_true",
         help=f"ingest optional {DRIVER_STATS_TAG} JSON lines from logcat -v monotonic",
+    )
+    parser.add_argument(
+        "--signatures",
+        action="append",
+        default=[],
+        metavar="PATH.json",
+        help="repeatable fault-signature JSON table; 'logcat' rule hits become timeline fault markers",
     )
     parser.add_argument("--icd-variant", choices=("baseline", "diagnostic", "unknown"), help="installed ICD variant")
     parser.add_argument("--icd-sha256", help="SHA-256 hex digest of installed ICD binary")
@@ -2386,7 +2483,9 @@ def handle_telemetry_host_cli(args: argparse.Namespace) -> int | None:
         if as_json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"stamped {res['frame_count']} frames -> {res['contact_sheet_path']} (sha256={res['contact_sheet_sha256'][:12]})")
+            unplaced = len(res["unplaced_fault_markers"])
+            note = f" unplaced_faults={unplaced}" if unplaced else ""
+            print(f"stamped {res['frame_count']} frames -> {res['contact_sheet_path']} (sha256={res['contact_sheet_sha256'][:12]}){note}")
         return 0
 
     if subcmd == "view":
@@ -2445,13 +2544,14 @@ def handle_telemetry_cli(adb: Any, args: argparse.Namespace, device_dir: Path | 
             stall_followup_sec=float(getattr(args, "stall_followup_sec", DEFAULT_STALL_FOLLOWUP_SEC)),
             no_screenshot=bool(getattr(args, "no_screenshot", False)),
             enable_driver_stats=bool(getattr(args, "driver_stats", False)),
+            signatures=list(getattr(args, "signatures", None) or []),
             package_metadata=pkg_meta,
             on_record=_emit_rec,
         )
         if as_json:
             print(json.dumps(summary, indent=2))
         return 0
-    except (TelemetryError, ValueError) as exc:
+    except (TelemetryError, FaultsError, ValueError) as exc:
         msg = redact_text(str(exc), adb)
         if as_json:
             print(json.dumps({"ok": False, "error": msg}))

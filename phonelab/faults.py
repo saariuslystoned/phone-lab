@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
 import re
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -39,6 +40,9 @@ _LOGCAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+# Every `gpu_driver_error` alternative starts with one of these; checking first keeps full-buffer scans fast.
+_GPU_DRIVER_WORDS = ("rgx", "pvr", "mali", "kgsl", "adreno", "gpu", "powervr", "iommu")
+
 _KERNEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hwr", re.compile(r"\bHWR\b|hardware\s+recovery|rgx.*recover", re.I)),
     ("mmu_fault", re.compile(r"\bmmu\b.*fault|page\s+fault|iommu.*fault|\bgpu\s+fault\b", re.I)),
@@ -62,6 +66,26 @@ _DROPBOX_ENTRY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(\S+
 
 _MAX_MATCHED_LINES = 200
 _MAX_BUFFER_RECORDS = 1000
+_MAX_LOGCAT_LINES = 50_000
+_FULL_LOGCAT_TIMEOUT_S = 60.0
+# Firmware hang reports can arrive only through `kernel`, which unrooted shells can still read via logcat.
+LOGCAT_FAULT_BUFFERS = "crash,kernel,main,system"
+# Buffers that are normally empty, so a first entry inside the window is not evidence of rollover.
+_QUIET_LOGCAT_BUFFERS = ("crash", "kernel")
+
+# `logcat -v threadtime -v year -v zone`: `2026-12-13 12:00:00.123 +0000  pid  tid L tag: msg`
+_LOGCAT_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\d* ([+-]\d{4})\s")
+_LOGCAT_BUFFER_RE = re.compile(r"^-+ beginning of (\S+)")
+
+# Environment dumps name GPU/driver variables (false `gpu_driver_error` hits) and can carry tokens.
+# Numeric values do not count, so `STATUS=0x1 ADDR=0x2 CTX=3` register dumps are still scanned.
+_ENV_ASSIGN_RE = re.compile(r"\b[A-Z][A-Z0-9_]{2,}=(?!(?:0[xX])?[0-9a-fA-F]+\b)[^\s,]")
+_ENV_SECRET_RE = re.compile(r"\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY)[A-Z0-9_]*=\S")
+# One-variable-per-line dumps: the whole message is `NAME=value`, so `fault: TYPE_X=...` never qualifies.
+_ENV_ONLY_LINE_RE = re.compile(
+    r"^(?:\S+\s+){3,5}[VDIWEF]\s+[^:]*:\s*(?:export\s+)?(?:PATH|HOME|[A-Z][A-Z0-9]*_[A-Z0-9_]+)="
+    r"(?!(?:0[xX])?[0-9a-fA-F]+\s*$)\S+\s*$"
+)
 
 
 class FaultsError(Exception):
@@ -224,6 +248,28 @@ def _canonical_source_for_rule(rule_source: str) -> str:
     return "kernel" if rule_source in ("kernel", "kmsg", "dmesg") else rule_source
 
 
+def is_env_dump_line(line: str) -> bool:
+    """True for environment-variable dump lines, which must never be scanned or stored."""
+    if "=" not in line:
+        return False
+    return bool(
+        _ENV_SECRET_RE.search(line)
+        or _ENV_ONLY_LINE_RE.search(line)
+        or len(_ENV_ASSIGN_RE.findall(line)) >= 3
+    )
+
+
+def _logcat_ts(line: str) -> float | None:
+    """Device epoch seconds of one logcat line, or None when it carries no year+zone timestamp."""
+    m = _LOGCAT_TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        return dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S.%f %z").timestamp()
+    except ValueError:
+        return None
+
+
 def _evaluate_signatures_on_snapshot(
     snap: dict[str, Any],
     tables: Sequence[dict[str, Any]],
@@ -284,52 +330,76 @@ def _evaluate_signatures_on_snapshot(
             if not readable:
                 continue
             pat: re.Pattern[str] = rule["compiled"]
+            # Keep the newest hits per rule so old buffer content can never crowd out a new fault.
+            rule_hits: deque[dict[str, Any]] = deque(maxlen=_MAX_MATCHED_LINES)
             for seq_val, ts_val, ln in rows:
                 if pat.search(ln):
-                    matches.append(
+                    rule_hits.append(
                         {
                             "id": rule["id"],
                             "domain": rule["domain"],
                             "severity": rule["severity"],
                             "source": canon_src,
                             "seq": seq_val,
-                            "timestamp_s": ts_val,
+                            "timestamp_s": _logcat_ts(ln) if canon_src == "logcat" else ts_val,
                             "line": redact_text(ln, adb),
                             "table_sha256": rule["table_sha256"],
                         }
                     )
-    return matches[: _MAX_MATCHED_LINES * 2]
+            matches.extend(rule_hits)
+    return matches
 
 
 def parse_logcat_faults(text: str, *, adb: Any = None) -> dict:
-    """Scan bounded logcat output for Java crashes, native signals, ANRs, and GPU faults."""
+    """Scan logcat output for Java crashes, native signals, ANRs, and GPU faults.
+
+    `buffers` maps each log buffer to the device time of its oldest retained line, which is how
+    `diff_fault_snapshots` proves the buffer still reaches back to the "before" snapshot.
+    """
     counts: dict[str, int] = {name: 0 for name, _ in _LOGCAT_PATTERNS}
-    matches: list[dict[str, str]] = []
+    matches: deque[dict[str, str]] = deque(maxlen=_MAX_MATCHED_LINES)
     clean_lines: list[str] = []
     lines = text.splitlines()
+    buffers: dict[str, float] = {}
+    pending_buffer: str | None = "unknown"
+    env_lines_excluded = 0
 
     for raw in lines:
         line = raw.strip()
         if not line:
             continue
+        m_buf = _LOGCAT_BUFFER_RE.match(line)
+        if m_buf:
+            pending_buffer = m_buf.group(1)
+            continue
+        if pending_buffer is not None and (ts := _logcat_ts(line)) is not None:
+            buffers.setdefault(pending_buffer, ts)
+            pending_buffer = None
+        if is_env_dump_line(line):
+            env_lines_excluded += 1
+            continue
         redacted = redact_text(line, adb)
         clean_lines.append(redacted)
         matched_cat: str | None = None
+        low = line.lower()
+        gpu_line = any(word in low for word in _GPU_DRIVER_WORDS)
         for cat, pat in _LOGCAT_PATTERNS:
-            if pat.search(line):
+            if (gpu_line or cat != "gpu_driver_error") and pat.search(line):
                 counts[cat] += 1
                 if matched_cat is None:
                     matched_cat = cat
-        if matched_cat is not None and len(matches) < _MAX_MATCHED_LINES:
+        if matched_cat is not None:
             matches.append({"category": matched_cat, "line": redacted})
 
     return {
         "readable": True,
         "lines_scanned": len(lines),
+        "env_lines_excluded": env_lines_excluded,
+        "buffers": buffers,
         "total_matches": len(matches) if sum(counts.values()) <= _MAX_MATCHED_LINES else sum(counts.values()),
         "counts": counts,
-        "matches": matches,
-        "lines": clean_lines[-_MAX_BUFFER_RECORDS:],
+        "matches": list(matches),
+        "lines": clean_lines,
     }
 
 
@@ -678,20 +748,32 @@ def _compute_domain_verdicts(
 def capture_fault_snapshot(
     adb: Any,
     *,
-    logcat_lines: int = 400,
+    logcat_lines: int | None = 400,
     cursor_path: str | Path | None = None,
     signatures: Sequence[str | Path | dict[str, Any]] | None = None,
 ) -> dict:
-    """Capture a bounded fault snapshot across logcat, dropbox, kernel ring buffer, PVR, and external signatures."""
+    """Capture a fault snapshot across logcat, dropbox, kernel ring buffer, PVR, and external signatures.
+
+    Pass `logcat_lines=None` for snapshots that will be diffed: it reads every retained logcat line. A
+    tail that does not reach back to the "before" snapshot diffs as `GAP_DETECTED`, never `CLEAN`.
+    """
     sig_tables = load_signature_tables(signatures)
     captured_at = time.time()
 
-    # 1. Bounded logcat
+    # 1. Logcat. Read the device clock first so nothing logged during the dump falls between snapshots.
+    device_clock = _safe_shell(adb, "date", "+%s").strip()
+    lc_cmd = ["logcat", "-d", "-b", LOGCAT_FAULT_BUFFERS, "-v", "threadtime", "-v", "year", "-v", "zone"]
+    if logcat_lines is not None:
+        lc_cmd += ["-t", str(int(logcat_lines))]
     try:
-        lc_raw = adb.shell(
-            "logcat", "-d", "-b", "crash,main,system", "-v", "threadtime", "-t", str(int(logcat_lines))
-        )
+        lc_raw = adb.shell(*lc_cmd, timeout=_FULL_LOGCAT_TIMEOUT_S if logcat_lines is None else 15)
         logcat_info = parse_logcat_faults(lc_raw, adb=adb)
+        logcat_info["tail_lines"] = logcat_lines
+        logcat_info["device_time_s"] = (
+            float(device_clock)
+            if device_clock.isdigit()
+            else next((t for ln in reversed(logcat_info["lines"]) if (t := _logcat_ts(ln)) is not None), None)
+        )
     except Exception as exc:
         logcat_info = {
             "readable": False,
@@ -854,6 +936,9 @@ def capture_fault_snapshot(
         "pvr": pvr_info,
     }
     sig_matches = _evaluate_signatures_on_snapshot(snap_base, sig_tables, adb=adb)
+    # Bound storage only after every supplied signature has seen the whole window.
+    logcat_info["lines_dropped"] = max(0, len(logcat_info["lines"]) - _MAX_LOGCAT_LINES)
+    logcat_info["lines"] = logcat_info["lines"][-_MAX_LOGCAT_LINES:]
     sig_by_source: set[str] = {m["source"] for m in sig_matches}
     sig_by_domain: set[str] = {m["domain"] for m in sig_matches}
 
@@ -926,7 +1011,11 @@ def capture_fault_snapshot(
         "signature_tables": _signature_tables_metadata(sig_tables),
         "signature_matches": sig_matches,
     }
-    return redact_obj(snap, adb)
+    # Log lines were redacted while parsing; a second pass over the whole buffer would only cost time.
+    stored_lines = logcat_info.pop("lines")
+    clean = redact_obj(snap, adb)
+    clean["logcat"]["lines"] = stored_lines
+    return clean
 
 
 def _counter_diff_items(before_items: list[Any], after_items: list[Any]) -> list[Any]:
@@ -939,12 +1028,57 @@ def _counter_diff_items(before_items: list[Any], after_items: list[Any]) -> list
     return out
 
 
+def _logcat_since(before: dict[str, Any]) -> float | None:
+    """Device time of the "before" snapshot (host time for snapshots that predate `device_time_s`)."""
+    since = (before.get("logcat") or {}).get("device_time_s")
+    return since if since is not None else before.get("captured_at")
+
+
+def _logcat_gap_reason(
+    before: dict[str, Any], after: dict[str, Any], sig_tables: Sequence[dict[str, Any]]
+) -> str | None:
+    """Why the "after" logcat cannot prove it covers everything since "before", or None when it can."""
+    b = before.get("logcat") or {}
+    a = after.get("logcat") or {}
+    if not (b.get("readable", True) and a.get("readable", True)):
+        return "unavailable"
+    if any(s.get("lines_scanned") and not s.get("buffers") for s in (b, a)):
+        return "no_coverage_record"
+    since = _logcat_since(before)
+    if since is None:
+        return None
+    if a.get("device_time_s") is not None and a["device_time_s"] < since:
+        return "clock_regression"
+
+    b_bufs: dict[str, float] = b.get("buffers") or {}
+    a_bufs: dict[str, float] = a.get("buffers") or {}
+    for name, oldest in a_bufs.items():
+        # Checked per buffer: an old line in a quiet buffer says nothing about a busy one. An unchanged
+        # oldest line means nothing was evicted.
+        if oldest > max(since, b_bufs.get(name, since)) and (name in b_bufs or name not in _QUIET_LOGCAT_BUFFERS):
+            return "rolled_over"
+    if a.get("tail_lines") is None and set(b_bufs) - set(a_bufs):
+        return "rolled_over"
+
+    # Tables first supplied at diff time only see the stored lines.
+    if a.get("lines_dropped"):
+        recorded = {m.get("sha256") for m in (after.get("signature_tables") or []) if isinstance(m, dict)}
+        late = any(
+            rule["source"] == "logcat" for t in sig_tables if t["sha256"] not in recorded for rule in t["rules"]
+        )
+        first_ts = next((t for ln in a.get("lines") or [] if (t := _logcat_ts(ln)) is not None), None)
+        if late and (first_ts is None or first_ts > since):
+            return "stored_lines_truncated"
+    return None
+
+
 def _diff_signature_matches(
     before: dict[str, Any],
     after: dict[str, Any],
     sig_tables: Sequence[dict[str, Any]],
     *,
     boot_reset: bool,
+    logcat_since: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Combine snapshot-recorded signature matches and freshly supplied `--signatures` tables."""
     before_shas = {
@@ -977,6 +1111,12 @@ def _diff_signature_matches(
         b_recorded = b_recorded + _evaluate_signatures_on_snapshot(before, extra_for_before)
     if extra_for_after:
         a_recorded = a_recorded + _evaluate_signatures_on_snapshot(after, extra_for_after)
+    if logcat_since is not None:
+        a_recorded = [
+            m
+            for m in a_recorded
+            if m.get("source") != "logcat" or m.get("timestamp_s") is None or m["timestamp_s"] >= logcat_since
+        ]
 
     k_b = before.get("kernel") or {}
     k_a = after.get("kernel") or {}
@@ -1039,9 +1179,14 @@ def diff_fault_snapshots(
     # 1. Logcat delta
     lc_b = before.get("logcat") or {}
     lc_a = after.get("logcat") or {}
-    lc_readable = bool(lc_b.get("readable", True) and lc_a.get("readable", True))
+    lc_since = _logcat_since(before)
+    lc_gap = _logcat_gap_reason(before, after, sig_tables)
     b_matches = [(m.get("category", ""), m.get("line", "")) for m in lc_b.get("matches", [])]
-    a_matches = [(m.get("category", ""), m.get("line", "")) for m in lc_a.get("matches", [])]
+    a_matches = [
+        (m.get("category", ""), m.get("line", ""))
+        for m in lc_a.get("matches", [])
+        if lc_since is None or (ts := _logcat_ts(m.get("line", ""))) is None or ts >= lc_since
+    ]
     new_lc_pairs = _counter_diff_items(b_matches, a_matches)
     new_lc_matches = [{"category": cat, "line": ln} for cat, ln in new_lc_pairs]
     lc_cat_counts: dict[str, int] = {}
@@ -1227,7 +1372,7 @@ def diff_fault_snapshots(
 
     # 5. External signature deltas
     new_sig_matches, all_sig_meta = _diff_signature_matches(
-        before, after, sig_tables, boot_reset=boot_reset
+        before, after, sig_tables, boot_reset=boot_reset, logcat_since=lc_since
     )
     sig_counts_by_id: dict[str, int] = {}
     sig_counts_by_domain: dict[str, int] = {}
@@ -1240,6 +1385,18 @@ def diff_fault_snapshots(
         sig_counts_by_domain[dom] = sig_counts_by_domain.get(dom, 0) + 1
         sig_sources_faulted.add(str(m.get("source", "")))
         sig_domains_faulted.add(dom)
+
+    # Unclassified dropbox tags (service restarts, etc.) also appear in healthy runs: warn, never fault.
+    sig_dropbox_lines = [str(m.get("line", "")) for m in new_sig_matches if m.get("source") == "dropbox"]
+    unclassified: dict[str, int] = {}
+    for entry in new_db_entries:
+        ts_str, tag = entry["timestamp"], entry["tag"]
+        if any(k in tag.lower() for k in ("anr", "crash", "tombstone")):
+            continue
+        if any(ln.startswith(f"{ts_str} {tag} (") for ln in sig_dropbox_lines):
+            continue
+        unclassified[tag] = unclassified.get(tag, 0) + 1
+    warnings = [{"source": "dropbox", "tag": tag, "count": n} for tag, n in sorted(unclassified.items())]
 
     total_new_faults = (
         len(new_lc_matches)
@@ -1257,7 +1414,7 @@ def diff_fault_snapshots(
     # 3-state per-source verdicts ("clean" / "fault" / "unavailable")
     if len(new_lc_matches) > 0 or "logcat" in sig_sources_faulted:
         lc_verdict = "fault"
-    elif not lc_readable:
+    elif lc_gap:
         lc_verdict = "unavailable"
     else:
         lc_verdict = "clean"
@@ -1301,7 +1458,7 @@ def diff_fault_snapshots(
                 else:
                     b_dv = (before.get("domain_verdicts") or {}).get(dom)
                     a_dv = (after.get("domain_verdicts") or {}).get(dom)
-                    if b_dv == "unavailable" or a_dv == "unavailable" or k_verdict == "unavailable":
+                    if b_dv == "unavailable" or a_dv == "unavailable" or "unavailable" in (k_verdict, lc_verdict):
                         domain_verdicts[dom] = "unavailable"
                     else:
                         domain_verdicts[dom] = "clean"
@@ -1311,7 +1468,7 @@ def diff_fault_snapshots(
 
     if total_new_faults > 0:
         status = "FAULTS_DETECTED"
-    elif gap_detected:
+    elif gap_detected or lc_gap:
         status = "GAP_DETECTED"
     else:
         status = "CLEAN"
@@ -1321,8 +1478,9 @@ def diff_fault_snapshots(
         "clean": status == "CLEAN",
         "boot_reset": boot_reset,
         "wrap_detected": wrap_detected,
-        "gap_detected": gap_detected,
+        "gap_detected": gap_detected or bool(lc_gap),
         "total_new_faults": total_new_faults,
+        "warnings": warnings,
         "source_verdicts": source_verdicts,
         "domain_verdicts": domain_verdicts,
         "continuity": {
@@ -1347,6 +1505,9 @@ def diff_fault_snapshots(
             "new_count": len(new_lc_matches),
             "counts": lc_cat_counts,
             "new_matches": new_lc_matches,
+            "since_device_time_s": lc_since,
+            "gap_reason": lc_gap,
+            "env_lines_excluded": lc_a.get("env_lines_excluded", 0),
         },
         "dropbox": {
             "anr_delta": db_deltas["anr"],
@@ -1455,7 +1616,7 @@ def register_faults_cli(sub: argparse._SubParsersAction, device_parent: argparse
     flt_sub = flt.add_subparsers(dest="faults_command", required=True)
 
     snap = flt_sub.add_parser("snapshot", help="capture a bounded fault snapshot", parents=[device_parent])
-    snap.add_argument("--logcat-lines", type=int, default=400, help="bounded logcat tail lines")
+    snap.add_argument("--logcat-lines", type=int, help="read only the last N logcat lines (default: all retained)")
     snap.add_argument("--cursor", metavar="PATH", help="kernel kmsg/dmesg cursor file")
     snap.add_argument(
         "--signatures",
@@ -1489,7 +1650,7 @@ def register_faults_cli(sub: argparse._SubParsersAction, device_parent: argparse
         help="wrap a device command with before/after fault diffing",
         parents=[device_parent],
     )
-    wr.add_argument("--logcat-lines", type=int, default=400, help="bounded logcat tail lines")
+    wr.add_argument("--logcat-lines", type=int, help="read only the last N logcat lines (default: all retained)")
     wr.add_argument("--cursor", metavar="PATH", help="kernel kmsg/dmesg cursor file")
     wr.add_argument(
         "--signatures",
@@ -1501,6 +1662,13 @@ def register_faults_cli(sub: argparse._SubParsersAction, device_parent: argparse
     wr.add_argument("--check-gpu", action="store_true", help="run preflight GPU wedge check before command")
     _add_optional_flag(wr, "--json", action="store_true", help="emit JSON output")
     wr.add_argument("wrap_cmd", nargs=argparse.REMAINDER, help="device command to execute (prefix with --)")
+
+
+def _format_diff_line(diff: dict[str, Any]) -> str:
+    warns = ",".join(f"{w['tag']}:{w['count']}" for w in diff["warnings"]) or "none"
+    line = f"status={diff['status']} new_faults={diff['total_new_faults']} gap={diff['gap_detected']} warnings={warns}"
+    reason = diff["logcat"]["gap_reason"]
+    return f"{line} logcat_gap={reason}" if reason else line
 
 
 def handle_faults_cli(adb: Any, args: argparse.Namespace) -> int:
@@ -1516,7 +1684,7 @@ def handle_faults_cli(adb: Any, args: argparse.Namespace) -> int:
             if as_json:
                 print(json.dumps(diff, indent=2))
             else:
-                print(f"status={diff['status']} new_faults={diff['total_new_faults']} gap={diff['gap_detected']}")
+                print(_format_diff_line(diff))
             return 0 if diff["clean"] else 3
 
         if cmd == "snapshot":
@@ -1531,7 +1699,11 @@ def handle_faults_cli(adb: Any, args: argparse.Namespace) -> int:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
             if as_json or not args.out:
-                print(json.dumps(snap, indent=2))
+                # `--out` keeps the full window; stdout keeps the short tail it always had.
+                lc = snap["logcat"]
+                shown = lc["lines"][-_MAX_BUFFER_RECORDS:]
+                dropped = lc["lines_dropped"] + len(lc["lines"]) - len(shown)
+                print(json.dumps({**snap, "logcat": {**lc, "lines": shown, "lines_dropped": dropped}}, indent=2))
             return 0
 
         if cmd == "check-gpu":
@@ -1539,7 +1711,11 @@ def handle_faults_cli(adb: Any, args: argparse.Namespace) -> int:
             if as_json:
                 print(json.dumps(res, indent=2))
             else:
-                print(f"gpu ok={res['ok']} wedged={res['wedged']} reasons={res['reasons']}")
+                note = " (no readable GPU state: health not verified)" if res["degraded"] else ""
+                print(
+                    f"gpu ok={res['ok']} wedged={res['wedged']} degraded={res['degraded']} "
+                    f"reasons={res['reasons']}{note}"
+                )
             return 0 if res["ok"] else 3
 
         if cmd == "wrap":
@@ -1601,7 +1777,7 @@ def handle_faults_cli(adb: Any, args: argparse.Namespace) -> int:
             if as_json:
                 print(json.dumps(payload, indent=2))
             else:
-                print(f"wrap ok={ok} status={diff['status']} new_faults={diff['total_new_faults']}")
+                print(f"wrap ok={ok} {_format_diff_line(diff)}")
             if not diff["clean"]:
                 return 3
             return 0 if cmd_ok else 1
