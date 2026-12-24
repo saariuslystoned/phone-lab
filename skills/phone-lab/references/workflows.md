@@ -159,6 +159,10 @@ python3 -P -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 
 - One argument after `--` is a device shell script; several arguments are one command, quoted verbatim.
 - The device sends SIGTERM at `--timeout` and SIGKILL `--kill-after` later; the host stops waiting at
   `--timeout` + `--host-grace`. Failed side-channel probes end a wedged run in about 35 s by default.
+- An aborted run (timeout, stall, lost lease, Ctrl-C, SIGTERM) leaves no process behind, whatever process
+  group it moved to; `remote_cleanup` reports the outcome. If the connection breaks, the device still ends
+  the command at `--timeout`. Background processes survive a normal exit; an abort spares only those that
+  were detached with `setsid`.
 - Read `status` in the JSON result. A device command's own exit code passes through and can equal
   any code below, so the process exit code alone is ambiguous.
 

@@ -48,7 +48,7 @@ RESULT_KEYS = {
     "lease_renewals", "remote_cleanup", "faults", "recovery", "warnings", "redacted",
 }
 
-# Runs wrapped commands and cleanup locally; everything else gets canned answers.
+# Runs wrapped commands and cleanup on the fake device; everything else gets canned answers.
 FAKE_ADB = """\
 #!/bin/sh
 state=$FAKE_DEVICE_STATE
@@ -69,14 +69,75 @@ if [ "$*" = true ]; then
   exit 0
 fi
 case "$*" in
-  *phonelab-exec-*|"for p in "*) PATH="{bin}:$PATH" exec /bin/sh -c "$*" ;;
+  *phonelab-exec-*|"for n in "*) PATH="{bin}:$PATH" exec "{bin}/adbd" "$*" ;;
   "getprop sys.boot_completed"*) cat "$state/boot" ;;
   logcat*) [ -f "$state/logcat_hangs" ] && exec sleep 30; cat "$state/logcat" 2>/dev/null; exit 0 ;;
   *) exit 0 ;;
 esac
 """
 
-# Mirrors current toybox: the command gets its own process group; 124 after TERM, 137 after KILL.
+# Mirrors adbd: every shell leads its own session, and losing the client hangs up only that first process.
+FAKE_ADBD = """\
+#!{python} -ES
+import os, shutil, signal, subprocess, sys, threading, time
+state = os.environ["FAKE_DEVICE_STATE"]
+def flagged(name, verb):
+    return verb in sys.argv[1] and os.path.exists(os.path.join(state, name))
+if flagged("slow_cleanup", "for n in "):
+    time.sleep(0.5)
+client, code, out, err = os.pipe(), os.pipe(), os.pipe(), os.pipe()
+if os.fork():
+    for _read_end, write_end in (code, out, err):
+        os.close(write_end)
+    if flagged("slow_link", "phonelab-exec-"):
+        time.sleep(1.5)
+    relays = [threading.Thread(target=shutil.copyfileobj, args=(open(pipe[0], "rb", 0), open(fd, "wb", 0)))
+              for pipe, fd in ((out, 1), (err, 2))]
+    for relay in relays:
+        relay.start()
+    while flagged("client_dies", "phonelab-exec-"):
+        if os.path.exists(os.path.join(state, "pid")):
+            os.kill(os.getpid(), signal.SIGKILL)
+        time.sleep(0.02)
+    for relay in relays:
+        relay.join()
+    sys.exit(int(os.read(code[0], 8) or 255))
+os.setsid()
+os.close(client[1])
+null = os.open(os.devnull, os.O_RDWR)
+for host_fd in (0, 1, 2):
+    os.dup2(null, host_fd)
+shell = subprocess.Popen(["/bin/sh", "-c", sys.argv[1]], stdout=out[1], stderr=err[1], start_new_session=True)
+for pipe in (out, err):
+    for end in pipe:
+        os.close(end)
+with open(os.path.join(state, "sessions"), "a") as log:
+    log.write(f"{{shell.pid}}\\n")
+def hang_up():
+    os.read(client[0], 1)
+    shell.send_signal(signal.SIGHUP)
+threading.Thread(target=hang_up, daemon=True).start()
+status = shell.wait()
+os.write(code[1], b"%d" % (status if status >= 0 else 128 - status))
+os._exit(0)
+"""
+
+# Mirrors `ps -s SID,... -o pgid=`, which toybox has and macOS lacks.
+FAKE_PS = """\
+#!{python} -ES
+import os, subprocess, sys
+assert sys.argv[1] == "-s" and sys.argv[3:] == ["-o", "pgid="], sys.argv
+wanted = [int(sid) for sid in sys.argv[2].split(",")]
+for pid in subprocess.run(["/bin/ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
+    try:
+        if os.getsid(int(pid)) in wanted:
+            print(f"{{os.getpgid(int(pid)):5}}")
+    except OSError:
+        pass
+"""
+
+# Mirrors toybox: 124 after TERM, 137 after KILL, and it ends with its direct child. Android 14 and later put
+# the command in its own process group and signal that; before, `timeout` led the group and signalled one pid.
 FAKE_TIMEOUT = """\
 #!{python} -ES
 import os, signal, subprocess, sys
@@ -91,18 +152,22 @@ while args[0].startswith("-"):
         kill_after = float(value)
     else:
         sig = signal.SIGKILL
-child = subprocess.Popen(args[1:], preexec_fn=lambda: os.setpgid(0, 0))
+old = os.path.exists(os.path.join(state, "android13"))
+kill = os.kill if old else os.killpg
+if old and os.getpgrp() != os.getpid():
+    os.setpgid(0, 0)
+child = subprocess.Popen(args[1:], preexec_fn=None if old else lambda: os.setpgid(0, 0))
 code = 0
 try:
     child.wait(float(args[0]))
 except subprocess.TimeoutExpired:
     code = 137 if sig == signal.SIGKILL else 124
-    os.killpg(child.pid, sig)
+    kill(child.pid, sig)
     try:
         child.wait(kill_after)
     except subprocess.TimeoutExpired:
         code = 137
-        os.killpg(child.pid, signal.SIGKILL)
+        kill(child.pid, signal.SIGKILL)
         child.wait()
 sys.exit(code or child.returncode)
 """
@@ -124,10 +189,12 @@ def setUpModule():
     unittest.addModuleCleanup(tmp.cleanup)
     _TOOLS = Path(tmp.name).resolve()
     _script(_TOOLS / "adb", FAKE_ADB.format(bin=_TOOLS))
-    _script(_TOOLS / "timeout", FAKE_TIMEOUT.format(python=sys.executable))
+    for name, text in (("adbd", FAKE_ADBD), ("ps", FAKE_PS), ("timeout", FAKE_TIMEOUT)):
+        _script(_TOOLS / name, text.format(python=sys.executable))
     env = {**os.environ, "FAKE_DEVICE_STATE": str(_TOOLS)}
-    for argv in (["adb", "-s", SERIAL, "shell", "true"], ["timeout", "-k", "1", "5", "true"]):
-        subprocess.run([str(_TOOLS / argv[0]), *argv[1:]], env=env, check=True)
+    for argv in (["adb", "-s", SERIAL, "shell", "true"], ["adbd", "true"], ["ps", "-s", "1", "-o", "pgid="],
+                 ["timeout", "-k", "1", "5", "true"]):
+        subprocess.run([str(_TOOLS / argv[0]), *argv[1:]], env=env, check=True, stdout=subprocess.DEVNULL)
 
 
 def _alive(pid: int) -> bool:
@@ -166,6 +233,18 @@ class ExecCase(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in [n for n in os.environ if n.startswith("PHONELAB_LEASE_") or n == "ANDROID_SERIAL"]:
             del os.environ[name]
+        self.addCleanup(self.stop_device_processes)
+
+    def stop_device_processes(self):
+        """A "hung" device keeps its command by design; do not leave that running on the test machine."""
+        log = self.state / "sessions"
+        if not log.exists():
+            return
+        sessions = ",".join(log.read_text(encoding="utf-8").split())
+        listing = subprocess.run([str(_TOOLS / "ps"), "-s", sessions, "-o", "pgid="], capture_output=True, text=True)
+        for pgid in set(listing.stdout.split()):
+            with contextlib.suppress(OSError):
+                os.killpg(int(pgid), signal.SIGKILL)
 
     def write_pool(self, role: str, serial: str = SERIAL):
         entry = {"alias": KEY, "mode": "adb", "codename": KEY, "role": role, "serial": serial}
@@ -310,8 +389,8 @@ class LeaseTests(ExecCase):
 class TimeoutTests(ExecCase):
     def test_wrapper_uses_toybox_kill_after_syntax(self):
         remote = build_remote_command(["bench", "--n", "1"], ExecOptions(timeout_s=1234567, kill_after_s=2.5), "MARK")
-        self.assertIn("exec timeout -k 2.5 1234567 sh -c ", remote)
-        self.assertIn("exec timeout -s KILL 1234567 sh -c ", remote)
+        self.assertIn("; timeout -k 2.5 1234567 sh -c ", remote)
+        self.assertIn("; timeout -s KILL 1234567 sh -c ", remote)
         self.assertIn("bench --n 1", remote)
         self.assertEqual(shlex.split(remote)[-2].count("MARK:i:$$"), 1)
 
@@ -365,6 +444,122 @@ class TimeoutTests(ExecCase):
         proc.send_signal(signal.SIGTERM)
         self.assertNotEqual(proc.wait(10), 0)
         self.assertTrue(_wait_until(lambda: not _alive(pid)))
+
+
+class OrphanTests(ExecCase):
+    """No aborted run may leave a process behind on the device, whatever process group it moved to."""
+
+    def nested(self) -> str:
+        """The command's child ignores SIGTERM in a group of its own, as a nested `timeout` arranges."""
+        child = f"echo $$ > {self.state}/pid; {IGNORES_TERM}"
+        return f"timeout 60 sh -c {shlex.quote(child)} >/dev/null 2>&1 & sleep 60"
+
+    def device_pid(self) -> int:
+        pid_file = self.state / "pid"
+        self.assertTrue(_wait_until(lambda: pid_file.exists() and pid_file.read_text().strip(), 10))
+        return int(pid_file.read_text())
+
+    def assert_gone(self, pid: int):
+        self.assertTrue(_wait_until(lambda: not _alive(pid)), "orphaned on the device")
+
+    def start_cli(self, command: str, **limits) -> subprocess.Popen:
+        """Run `run_exec` in a process of its own, so it can be signalled."""
+        code = textwrap.dedent(f"""
+            from phonelab.adb import Adb
+            from phonelab.exec_cmd import ExecOptions, run_exec
+            adb = Adb(serial={SERIAL!r}, adb={self.adb.adb!r})
+            adb.lock_key = {KEY!r}
+            run_exec(adb, [{command!r}], owner={OWNER!r}, options=ExecOptions(**{limits!r}), lock_dir={str(self.locks)!r})
+        """)
+        proc = subprocess.Popen([sys.executable, "-c", code], cwd=REPO_ROOT, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_timeout_kills_nested_process_groups(self):
+        self.lease()
+        for generation in ("android14", "android13"):
+            self.flag(generation)
+            for side, limits in {"device": {}, "host": {"host_grace_s": 0, "kill_after_s": 20}}.items():
+                with self.subTest(generation, side=side):
+                    (self.state / "pid").unlink(missing_ok=True)
+                    res = self.exec(self.nested(), timeout_s=1.5, **limits)
+                    self.assertEqual((res["status"], res["remote_cleanup"]), ("timeout_killed", "cleaned"))
+                    self.assert_gone(self.device_pid())
+
+    def test_sigterm_kills_nested_process_groups(self):
+        self.lease()
+        proc = self.start_cli(self.nested())
+        pid = self.device_pid()
+        proc.send_signal(signal.SIGTERM)
+        self.assertNotEqual(proc.wait(10), 0)
+        self.assertIn("remote_cleanup=cleaned", proc.stderr.read())
+        self.assert_gone(pid)
+
+    def test_a_signal_that_the_caller_ignores_does_not_abort(self):
+        self.lease()
+        ignored = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what `nohup` does; the child inherits it
+        self.addCleanup(signal.signal, signal.SIGHUP, ignored)
+        proc = self.start_cli(f"echo $$ > {self.state}/pid; sleep 1; echo done > {self.state}/result")
+        self.device_pid()
+        proc.send_signal(signal.SIGHUP)
+        self.assertEqual(proc.wait(10), 0)
+        self.assertTrue((self.state / "result").exists())
+
+    def test_repeated_signals_do_not_cut_the_cleanup_short(self):
+        self.lease()
+        self.flag("slow_cleanup")
+        proc = self.start_cli(self.nested())
+        pid = self.device_pid()
+        proc.send_signal(signal.SIGTERM)
+        self.assertTrue(_wait_until(lambda: "for n in " in self.calls()))
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            proc.send_signal(sig)
+        self.assertNotEqual(proc.wait(10), 0)
+        self.assert_gone(pid)
+
+    def test_interrupt_between_a_timeout_and_its_cleanup(self):
+        self.lease()
+        with (
+            mock.patch.object(exec_cmd, "_probe_once", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.exec(self.nested(), timeout_s=1.5, host_grace_s=0, kill_after_s=20, probe_interval_s=60)
+        self.assert_gone(self.device_pid())
+
+    def test_signal_before_the_host_knows_the_pids(self):
+        self.lease()
+        self.flag("slow_link")
+        proc = self.start_cli(self.nested())
+        pid = self.device_pid()
+        proc.send_signal(signal.SIGTERM)
+        self.assertNotEqual(proc.wait(10), 0)
+        self.assert_gone(pid)
+
+    def test_command_is_cleaned_up_when_only_the_adb_client_is_killed(self):
+        self.lease()
+        self.flag("client_dies")
+        res = self.exec(self.nested())
+        self.assertEqual((res["status"], res["remote_exit_code"], res["remote_cleanup"]), ("nonzero", None, "cleaned"))
+        self.assert_gone(self.device_pid())
+
+    def test_lost_connection_keeps_the_time_limit_and_leaves_nothing(self):
+        """No host is left to clean up, so the device has to do it."""
+        remote = build_remote_command([self.nested()], ExecOptions(timeout_s=2.0, kill_after_s=0.2), "phonelab-exec-x")
+        client = subprocess.Popen([*self.adb._prefix(), "shell", remote], start_new_session=True,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pid = self.device_pid()
+        os.killpg(client.pid, signal.SIGKILL)
+        client.wait()
+        self.assertTrue(_wait_until(lambda: not _alive(pid), 6), "orphaned on the device without a time limit")
+
+    def test_normal_exit_leaves_background_processes_alone(self):
+        self.lease()
+        # Not mksh's own `sleep`: it would keep the output open, and adb waits for that.
+        res = self.exec(f"/bin/sleep 60 >/dev/null 2>&1 & echo $! > {self.state}/pid")
+        self.assertEqual((res["status"], res["remote_cleanup"]), ("ok", None))
+        self.assertTrue(_alive(self.device_pid()))
 
 
 class WatchdogTests(ExecCase):
