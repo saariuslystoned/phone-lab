@@ -1,13 +1,21 @@
-"""Non-root runtime verification evidence model (D11).
+"""Non-root runtime verification evidence model (D11) and stratified comparisons (D10).
 
 Separates `claim`, `verdict`, and `evidence_tier` so process-mapping checks
 can never masquerade as active-renderer proof, and denial/stale/contradictory
 or low-tier observations always fail closed to `unavailable`.
+
+`evaluate_comparison` adds an opt-in, caller-supplied `ComparisonPolicy` on top
+of the default ABBA/BAAB evaluator in `phonelab.receipts`.
 """
 from __future__ import annotations
 
+import math
+import random
 import re
+import statistics
 import time
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .adb import redact_text
@@ -970,4 +978,453 @@ def evaluate_evidence(
         lib_pattern=lib_pattern,
         access_method=access_method,
         best_effort=best_effort,
+    )
+
+
+STRATIFIED_COMPARISON_SCHEMA = "phonelab.stratified-comparison.v1"
+
+BASELINE_VARIANT = "A"
+CANDIDATE_VARIANT = "B"
+LOWER_IS_BETTER = "lower_is_better"
+HIGHER_IS_BETTER = "higher_is_better"
+VALID_METRIC_DIRECTIONS: tuple[str, ...] = (LOWER_IS_BETTER, HIGHER_IS_BETTER)
+
+# Block labels that must never vary inside one stratum, even when a policy omits them.
+_KNOWN_STRATA_KEYS: tuple[str, ...] = ("regime", "cooling_state")
+# The only two disjoint adjacent opposite-treatment pairs in both ABBA and BAAB.
+_PAIR_SLOTS: tuple[tuple[int, int], ...] = ((0, 1), (2, 3))
+
+
+def _require_int(name: str, value: Any, minimum: int | None = None) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+
+
+@dataclass(frozen=True)
+class ComparisonPolicy:
+    """Caller-supplied release profile for `evaluate_comparison`; no field has a default.
+
+    `min_blocks` and `min_pairs` apply to each stratum separately. `sentinel_bounds`
+    maps a slot metric name to a strict upper bound on its relative slowdown, so
+    sentinel metrics must be costs (time, energy) where lower is better.
+    """
+
+    policy_version: str
+    min_blocks: int
+    min_pairs: int
+    strata_keys: Sequence[str]
+    bootstrap_seed: int
+    bootstrap_iters: int
+    ci_level: float
+    metric_direction: str
+    sentinel_bounds: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.policy_version, str) or not self.policy_version.strip():
+            raise ValueError("policy_version must be a non-empty string")
+        # A policy may tighten the default two-block guard, never loosen it.
+        _require_int("min_blocks", self.min_blocks, 2)
+        _require_int("min_pairs", self.min_pairs, 1)
+        _require_int("bootstrap_seed", self.bootstrap_seed)
+        _require_int("bootstrap_iters", self.bootstrap_iters, 1)
+
+        level = _coerce_epoch(self.ci_level)
+        if level is None or not 0.0 < level < 1.0:
+            raise ValueError(f"ci_level must be between 0 and 1, got {self.ci_level!r}")
+        # With less than one expected resample per tail the interval is falsely narrow.
+        if self.bootstrap_iters * (1.0 - level) / 2.0 < 1.0 - 1e-9:
+            raise ValueError(f"bootstrap_iters={self.bootstrap_iters} cannot resolve a {level} interval")
+
+        if self.metric_direction not in VALID_METRIC_DIRECTIONS:
+            raise ValueError(
+                f"metric_direction must be one of {VALID_METRIC_DIRECTIONS}, got {self.metric_direction!r}"
+            )
+
+        if isinstance(self.strata_keys, str):
+            raise ValueError("strata_keys must be a sequence of names, not a string")
+        keys = tuple(self.strata_keys)
+        if not keys or any(not isinstance(k, str) or not k.strip() for k in keys) or len(set(keys)) != len(keys):
+            raise ValueError(f"strata_keys must be unique non-empty names, got {keys!r}")
+        object.__setattr__(self, "strata_keys", keys)
+
+        if not isinstance(self.sentinel_bounds, Mapping):
+            raise ValueError("sentinel_bounds must map sentinel names to bounds")
+        bounds: dict[str, float] = {}
+        for name, raw_bound in self.sentinel_bounds.items():
+            bound = _coerce_epoch(raw_bound)
+            if not isinstance(name, str) or not name.strip() or bound is None:
+                raise ValueError(f"sentinel bound must be a named finite number, got {name!r}: {raw_bound!r}")
+            bounds[name] = bound
+        object.__setattr__(self, "sentinel_bounds", MappingProxyType(bounds))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "policy_version": self.policy_version,
+            "min_blocks": self.min_blocks,
+            "min_pairs": self.min_pairs,
+            "strata_keys": list(self.strata_keys),
+            "bootstrap_seed": self.bootstrap_seed,
+            "bootstrap_iters": self.bootstrap_iters,
+            "ci_level": self.ci_level,
+            "metric_direction": self.metric_direction,
+            "sentinel_bounds": dict(self.sentinel_bounds),
+        }
+
+
+def _slot_metric(slot: Mapping[str, Any], name: str) -> float | None:
+    value = (slot.get("metrics") or {}).get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _relative_effect(baseline: float, candidate: float) -> float:
+    """Return `candidate/baseline - 1`, or NaN when that ratio is not meaningful."""
+    if not (math.isfinite(baseline) and math.isfinite(candidate)) or baseline <= 0 or candidate < 0:
+        return math.nan
+    # Not `candidate / baseline - 1`: its rounding can land just below an exactly met bound.
+    return (candidate - baseline) / baseline
+
+
+def _block_pairs(slots: Sequence[Mapping[str, Any]], metric: str) -> list[dict[str, Any]]:
+    """Build the two frozen pairs of one validated block, always candidate against baseline."""
+    pairs: list[dict[str, Any]] = []
+    for first, second in _PAIR_SLOTS:
+        base_idx, cand_idx = (first, second) if slots[first]["variant"] == BASELINE_VARIANT else (second, first)
+        baseline = _slot_metric(slots[base_idx], metric)
+        candidate = _slot_metric(slots[cand_idx], metric)
+        if baseline is None or candidate is None:
+            raise ValueError(f"slot is missing metric {metric!r}")
+        pairs.append(
+            {
+                "baseline_slot": base_idx,
+                "candidate_slot": cand_idx,
+                "baseline": baseline,
+                "candidate": candidate,
+                "delta": candidate - baseline,
+                "relative_effect": _relative_effect(baseline, candidate),
+            }
+        )
+    return pairs
+
+
+def _percentile(ordered: Sequence[float], q: float) -> float:
+    """Linearly interpolated percentile of an already sorted, non-empty sequence."""
+    pos = (len(ordered) - 1) * q
+    low = math.floor(pos)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+
+
+def _bootstrap_summary(
+    block_effects: Sequence[Sequence[float]],
+    policy: ComparisonPolicy,
+) -> dict[str, Any] | None:
+    """Summarize pair effects with a whole-block bootstrap CI; None when anything is non-finite."""
+    effects = [effect for block in block_effects for effect in block]
+    if not effects or not all(math.isfinite(effect) for effect in effects):
+        return None
+    rng = random.Random(policy.bootstrap_seed)
+    medians = sorted(
+        statistics.median([effect for block in rng.choices(block_effects, k=len(block_effects)) for effect in block])
+        for _ in range(policy.bootstrap_iters)
+    )
+    tail = (1.0 - policy.ci_level) / 2.0
+    summary = {
+        "median": statistics.median(effects),
+        "mean": sum(effects) / len(effects),
+        "p95": _percentile(sorted(effects), 0.95),
+        "ci_lower": _percentile(medians, tail),
+        "ci_upper": _percentile(medians, 1.0 - tail),
+    }
+    if not all(math.isfinite(value) for value in summary.values()):
+        return None
+    return {**summary, "ci_level": policy.ci_level, "ci_statistic": "median", "pair_count": len(effects)}
+
+
+def _evaluate_sentinel(
+    name: str,
+    bound: float,
+    blocks: Sequence[Sequence[Mapping[str, Any]]],
+    policy: ComparisonPolicy,
+) -> dict[str, Any]:
+    present = [_slot_metric(slot, name) is not None for slots in blocks for slot in slots]
+    summary = None
+    if not any(present):
+        reason = "missing_sentinel"
+    elif not all(present):
+        reason = "incomplete_sentinel"
+    else:
+        summary = _bootstrap_summary(
+            [[pair["relative_effect"] for pair in _block_pairs(slots, name)] for slots in blocks],
+            policy,
+        )
+        if summary is None:
+            reason = "undefined_ci"
+        elif not summary["ci_upper"] < bound:
+            reason = "ci_upper_not_below_bound"
+        else:
+            reason = None
+    return {"passed": reason is None, "reason": reason, "bound": bound, "summary": summary}
+
+
+def _block_label(
+    block: Mapping[str, Any],
+    slots: Sequence[Mapping[str, Any]],
+    key: str,
+) -> tuple[str | None, str | None]:
+    """Resolve one stratum label from a block and its slots as `(label, exclusion_reason)`."""
+    own = block.get(key)
+    labels = [own] if own is not None else []
+    labels += [slot.get(key, own) for slot in slots]
+    named = {label.strip() for label in labels if isinstance(label, str) and label.strip()}
+    if len(named) > 1:
+        return None, f"stratum_mismatch:{key}"
+    if not named or any(not isinstance(label, str) or not label.strip() for label in labels):
+        return None, f"missing_stratum:{key}"
+    return named.pop(), None
+
+
+def _block_structure_error(block: Mapping[str, Any], slots: Sequence[Mapping[str, Any]]) -> str | None:
+    from .receipts import VALID_ABBA_PATTERNS
+
+    block_index = block.get("block_index")
+    if isinstance(block_index, bool) or not isinstance(block_index, int):
+        return "missing_block_index"
+    pattern = block.get("pattern")
+    if pattern not in VALID_ABBA_PATTERNS:
+        return f"invalid_pattern:{pattern}"
+    if len(slots) != len(pattern):
+        return f"incomplete_block:{len(slots)}_of_{len(pattern)}_slots"
+    if any(slot.get("slot_index", idx) != idx for idx, slot in enumerate(slots)):
+        return "slot_order_mismatch"
+    if any(slot.get("variant") != variant for slot, variant in zip(slots, pattern)):
+        return "variant_pattern_mismatch"
+    return None
+
+
+def _ci_winner(summary: Mapping[str, Any], direction: str) -> str | None:
+    if summary["ci_lower"] <= 0 <= summary["ci_upper"]:
+        return None
+    candidate_is_lower = summary["ci_upper"] < 0
+    return "candidate" if candidate_is_lower == (direction == LOWER_IS_BETTER) else "baseline"
+
+
+def _evaluate_stratum(
+    labels: Mapping[str, str],
+    members: Mapping[str, Any],
+    *,
+    metric: str,
+    policy: ComparisonPolicy,
+) -> dict[str, Any]:
+    eligible = sorted(members["eligible"], key=lambda item: item[0])
+    pairs = [
+        {"block_index": block_index, **pair}
+        for block_index, slots in eligible
+        for pair in _block_pairs(slots, metric)
+    ]
+    shortfalls: list[dict[str, Any]] = []
+    if len(eligible) < policy.min_blocks:
+        shortfalls.append(
+            {"reason": "insufficient_blocks", "required": policy.min_blocks, "actual": len(eligible)}
+        )
+    if len(pairs) < policy.min_pairs:
+        shortfalls.append({"reason": "insufficient_pairs", "required": policy.min_pairs, "actual": len(pairs)})
+    for key, seen in members["undeclared"].items():
+        if len(seen) > 1:
+            shortfalls.append({"reason": f"undeclared_stratum_mix:{key}", "required": 1, "actual": len(seen)})
+
+    summary = None
+    sentinels: dict[str, dict[str, Any]] = {}
+    if not shortfalls:
+        effects = [pair["relative_effect"] for pair in pairs]
+        block_effects = [effects[idx : idx + len(_PAIR_SLOTS)] for idx in range(0, len(effects), len(_PAIR_SLOTS))]
+        summary = _bootstrap_summary(block_effects, policy)
+        if summary is None:
+            shortfalls.append({"reason": "undefined_ci", "required": None, "actual": None})
+        else:
+            sign = 1 if policy.metric_direction == HIGHER_IS_BETTER else -1
+            summary["win_count"] = sum(1 for effect in effects if sign * effect > 0)
+            blocks = [slots for _, slots in eligible]
+            sentinels = {
+                name: _evaluate_sentinel(name, bound, blocks, policy)
+                for name, bound in policy.sentinel_bounds.items()
+            }
+    return {
+        "strata": dict(labels),
+        "status": "insufficient_data" if shortfalls else "ok",
+        "observed_block_count": members["observed"],
+        "eligible_block_count": len(eligible),
+        "pair_count": len(pairs),
+        "shortfalls": shortfalls,
+        "pairs": pairs,
+        "summary": summary,
+        "sentinels": sentinels,
+        "winner": None,
+    }
+
+
+def _sentinel_gate(strata: Sequence[Mapping[str, Any]], policy: ComparisonPolicy, *, sufficient: bool) -> dict[str, Any]:
+    failures = [
+        {"strata": stratum["strata"], "sentinel": name, "reason": result["reason"]}
+        for stratum in strata
+        for name, result in stratum["sentinels"].items()
+        if not result["passed"]
+    ]
+    if not policy.sentinel_bounds:
+        status = "not_declared"
+    elif not sufficient:
+        status = "insufficient_data"
+    else:
+        status = "fail" if failures else "pass"
+    return {"status": status, "passed": status == "pass", "failures": failures}
+
+
+def evaluate_comparison(
+    blocks: Sequence[Mapping[str, Any]],
+    *,
+    metric: str = "duration_s",
+    policy: ComparisonPolicy | None = None,
+    gate_spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare variant B (candidate) with variant A (baseline) over ABBA/BAAB blocks.
+
+    Without a `policy` this is exactly `receipts.evaluate_abba_blocks`. With one, each
+    stratum is evaluated alone and never pooled: `status` is `ok` only when every
+    observed stratum meets the policy minimums, and `winner` is set only when every
+    stratum agrees and no declared sentinel fails. A stratum with no blocks at all
+    cannot be detected here, so callers must check that `strata` covers their plan.
+    """
+    # Imported here because `receipts` imports this module.
+    from .receipts import _check_slot_gates, _scrub_paths, evaluate_abba_blocks
+
+    if policy is None:
+        return evaluate_abba_blocks(blocks, metric=metric, gate_spec=gate_spec)
+
+    eff_gates = dict(gate_spec or {"require_clean_faults": True})
+    undeclared_keys = [key for key in _KNOWN_STRATA_KEYS if key not in policy.strata_keys]
+    exclusions: list[dict[str, Any]] = []
+    raw_samples: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, ...], dict[str, Any]] = {}
+    seen_blocks: set[tuple[tuple[str, ...], int]] = set()
+
+    for block in blocks:
+        block_index = block.get("block_index")
+        slots = list(block.get("slots") or ())
+        resolved = {key: _block_label(block, slots, key) for key in (*policy.strata_keys, *undeclared_keys)}
+        labels = {key: resolved[key][0] for key in policy.strata_keys}
+
+        def exclude(reason: str, slot_index: int | None = None, variant: Any = None) -> None:
+            exclusions.append(
+                {
+                    "block_index": block_index,
+                    "slot_index": slot_index,
+                    "variant": variant,
+                    "strata": labels,
+                    "reason": reason,
+                }
+            )
+
+        for idx, slot in enumerate(slots):
+            raw_samples.append(
+                {
+                    "block_index": block_index,
+                    "slot_index": slot.get("slot_index", idx),
+                    "pattern": block.get("pattern"),
+                    "variant": slot.get("variant"),
+                    "strata": labels,
+                    "value": (slot.get("metrics") or {}).get(metric),
+                    "metrics": dict(slot.get("metrics") or {}),
+                    "vitals": slot.get("vitals"),
+                    "faults": slot.get("faults"),
+                }
+            )
+
+        label_errors = [
+            error
+            for key, (_, error) in resolved.items()
+            if error and (key in policy.strata_keys or error.startswith("stratum_mismatch"))
+        ]
+        if label_errors:
+            for error in label_errors:
+                exclude(error)
+            continue
+
+        stratum_key = tuple(str(labels[key]) for key in policy.strata_keys)
+        members = grouped.setdefault(
+            stratum_key,
+            {"observed": 0, "eligible": [], "undeclared": {key: set() for key in undeclared_keys}},
+        )
+        members["observed"] += 1
+
+        structure_error = _block_structure_error(block, slots)
+        if structure_error:
+            exclude(structure_error)
+            continue
+        if (stratum_key, block_index) in seen_blocks:
+            exclude("duplicate_block_index")
+            continue
+        seen_blocks.add((stratum_key, block_index))
+
+        slot_failed = False
+        for idx, slot in enumerate(slots):
+            passed, reason = _check_slot_gates(slot, metric=metric, gate_spec=eff_gates)
+            if not passed:
+                slot_failed = True
+                exclude(reason or "gate_failed", idx, slot.get("variant"))
+        if slot_failed:
+            exclude("incomplete_block")
+            continue
+        if not all(math.isfinite(pair["relative_effect"]) for pair in _block_pairs(slots, metric)):
+            exclude(f"undefined_relative_effect:{metric}")
+            continue
+
+        members["eligible"].append((block_index, slots))
+        for key in undeclared_keys:
+            members["undeclared"][key].add(resolved[key][0])
+
+    strata = [
+        _evaluate_stratum(dict(zip(policy.strata_keys, key)), grouped[key], metric=metric, policy=policy)
+        for key in sorted(grouped)
+    ]
+    sufficient = bool(strata) and all(stratum["status"] == "ok" for stratum in strata)
+    gate = _sentinel_gate(strata, policy, sufficient=sufficient)
+
+    winner = None
+    if sufficient and gate["status"] != "fail":
+        for stratum in strata:
+            stratum["winner"] = _ci_winner(stratum["summary"], policy.metric_direction)
+        winners = {stratum["winner"] for stratum in strata}
+        winner = winners.pop() if len(winners) == 1 else None
+
+    if sufficient:
+        reason = None
+    elif not strata:
+        reason = "no block has a resolvable stratum"
+    else:
+        short = sum(1 for stratum in strata if stratum["status"] != "ok")
+        reason = f"{short} of {len(strata)} strata do not meet the policy; see each stratum's shortfalls"
+
+    return _scrub_paths(
+        {
+            "schema": STRATIFIED_COMPARISON_SCHEMA,
+            "status": "ok" if sufficient else "insufficient_data",
+            "confidence_available": sufficient,
+            "reason": reason,
+            "metric": metric,
+            "effect": {
+                "definition": "candidate/baseline - 1",
+                "baseline_variant": BASELINE_VARIANT,
+                "candidate_variant": CANDIDATE_VARIANT,
+            },
+            "policy": policy.as_dict(),
+            "gate_spec": eff_gates,
+            "strata": strata,
+            "sentinel_gate": gate,
+            "winner": winner,
+            "exclusions": exclusions,
+            "raw_samples": raw_samples,
+        }
     )

@@ -123,6 +123,7 @@ not refused. See [plans/shared-machine-instances.md](plans/shared-machine-instan
 - [skills/phone-lab/SKILL.md](skills/phone-lab/SKILL.md) — canonical progressive-disclosure agent skill
 - [docs/skill-install.md](docs/skill-install.md) — standalone skill installation and trusted runtime provisioning
 - [docs/workflow-recipes.md](docs/workflow-recipes.md) — authoritative workflow recipes and safety contract
+- [docs/recipes/](docs/recipes/README.md) — machine-readable operation recipes and the proof manifest schema
 - [docs/benchmark-recipe.md](docs/benchmark-recipe.md) — ABBA/BAAB paired benchmarks and session receipts
 - [docs/adr-001-tech-stack.md](docs/adr-001-tech-stack.md) — the stack decision
 - [docs/feature-map.md](docs/feature-map.md) — features, modules, tests, proof, status

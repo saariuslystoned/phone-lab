@@ -69,6 +69,14 @@ _INT64_SENTINEL = (1 << 63) - 1
 _NOT_A_ROW = ("wrong_tag", "empty", "log_divider")
 _MAX_REJECTED_SEEN = 4096
 
+ATTRIBUTED = "ATTRIBUTED"
+UNATTRIBUTED = "UNATTRIBUTED"
+OVERLAP_CLOCK_UNRECONCILED = "CLOCK_UNRECONCILED"
+OVERLAP_INSUFFICIENT_TIMESTAMPS = "INSUFFICIENT_TIMESTAMPS"
+OVERLAP_STAGE_SEMANTICS_INVALID = "STAGE_SEMANTICS_INVALID"
+OVERLAP_VALID = "VALID"
+KICK_SUM_SEMANTICS = "summed_kick_duration_not_wall_clock_gpu_latency"
+
 
 def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
@@ -424,6 +432,154 @@ def build_package_metadata(
         "icd_sha256": digest,
         "toggle_expected": norm_toggle,
         "meta": meta_summary,
+    }
+
+
+def _ns(row: Mapping[str, Any], key: str) -> int | None:
+    val = row.get(key)
+    return val if _is_strict_int(val) and val >= 0 else None
+
+
+def _is_attributed(row: Mapping[str, Any]) -> bool:
+    """True if the row names its pass, or an endpoint hash covers a pass of exactly one draw.
+
+    An endpoint hash only sees the first and last draw, so it cannot identify a multi-draw pass
+    (or one whose `draw_count` is unknown).
+    """
+    if _normalize_epoch(row.get("pass_id")) is not None:
+        return True
+    draws = row.get("draw_count")
+    return _normalize_epoch(row.get("endpoint_hash")) is not None and _is_strict_int(draws) and draws == 1
+
+
+def _kick_timing(kick: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    """`(end_ns, duration_ns)` of one kick; a measured start/end pair wins over `duration_ns`."""
+    start, end, duration = (_ns(kick, k) for k in ("start_ns", "end_ns", "duration_ns"))
+    if start is not None and end is not None:
+        return end, (end - start if end >= start else None)
+    if end is None and start is not None and duration is not None:
+        end = start + duration
+    return end, duration
+
+
+def compute_stage_overlap(
+    first: Mapping[str, Any] | None,
+    second: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Fail-closed overlap of two stage intervals: `intersection_ns / union_ns`.
+
+    A numeric fraction needs all four, checked in this order of precedence:
+    - both rows declare the same `clock_domain` (else `CLOCK_UNRECONCILED`);
+    - both have `start_ns` and `end_ns` with `end_ns >= start_ns` (else `INSUFFICIENT_TIMESTAMPS`);
+    - each is attributable to its own distinct `stage`, and both declare `stage_exclusive: true`
+      (else `STAGE_SEMANTICS_INVALID`). Exclusivity is never inferred from interval geometry.
+
+    `union_ns` is the time covered by either interval, without any gap between them. When it is
+    zero the fraction is `None` even though the status is `VALID`. A missing row declares no
+    stage, so it reports `STAGE_SEMANTICS_INVALID`.
+    """
+
+    def result(status: str, fraction: float | None = None) -> dict[str, Any]:
+        return {"overlap_status": status, "overlap_fraction": fraction}
+
+    if first is None or second is None:
+        return result(OVERLAP_STAGE_SEMANTICS_INVALID)
+
+    clocks = [r.get("clock_domain") for r in (first, second)]
+    if not isinstance(clocks[0], str) or not clocks[0].strip() or clocks[0] != clocks[1]:
+        return result(OVERLAP_CLOCK_UNRECONCILED)
+
+    a0, a1, b0, b1 = (_ns(r, k) for r in (first, second) for k in ("start_ns", "end_ns"))
+    if a0 is None or a1 is None or b0 is None or b1 is None or a1 < a0 or b1 < b0:
+        return result(OVERLAP_INSUFFICIENT_TIMESTAMPS)
+
+    stages = [_normalize_epoch(r.get("stage")) for r in (first, second)]
+    if (
+        None in stages
+        or stages[0] == stages[1]
+        or not all(_is_attributed(r) and r.get("stage_exclusive") is True for r in (first, second))
+    ):
+        return result(OVERLAP_STAGE_SEMANTICS_INVALID)
+
+    intersection_ns = max(0, min(a1, b1) - max(a0, b0))
+    union_ns = (a1 - a0) + (b1 - b0) - intersection_ns
+    return result(OVERLAP_VALID, intersection_ns / union_ns if union_ns > 0 else None)
+
+
+def summarize_kicks(
+    kicks: Iterable[Mapping[str, Any]],
+    *,
+    window_ns: tuple[int, int] | None = None,
+    frame_times_ns: Iterable[int] | None = None,
+    clock_domain: str = CLOCK_DOMAIN,
+    stage_pair: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Summarize GPU kick rows, normalized per frame when a window is given. Pure; no I/O.
+
+    `window_ns` is half-open `[start, end)`. `frame_times_ns` holds every distinct frame timestamp,
+    including frames without kicks; frames and window are in `clock_domain`. A kick belongs to the
+    window its end falls in, so adjacent windows count it once. An unmatched kick that never
+    completed is placed by its start.
+
+    Only kicks with `matched: true` feed `kick_sum_ns` and the per-frame values; other kicks are
+    reported as `unmatched_*`. Kicks that cannot be placed, and matched kicks without a usable
+    duration, go to `invalid_kick_count`. If any of those is a matched kick the numerator is
+    unknown, so per-frame values are `None`. They are also `None` without a window or frames.
+
+    `kick_sum_ns` adds up kick durations. Kicks can run concurrently, so it is not wall-clock GPU
+    latency. `stage_pair` is passed to `compute_stage_overlap` as is, not clipped to the window.
+    """
+    frame_count: int | None = None
+    if window_ns is not None:
+        lo, hi = window_ns
+        if not (_is_strict_int(lo) and _is_strict_int(hi) and 0 <= lo < hi):
+            raise ValueError("window_ns must be integer nanoseconds with 0 <= start < end")
+        if frame_times_ns is not None:
+            frames = list(frame_times_ns)
+            if all(_is_strict_int(t) and t >= 0 for t in frames):
+                frame_count = len({t for t in frames if lo <= t < hi})
+
+    matched = unmatched = invalid = matched_sum = unmatched_sum = 0
+    numerator_known = True
+    all_attributed = True
+    for kick in kicks:
+        is_matched = kick.get("matched") is True
+        end, duration = _kick_timing(kick)
+        usable = duration is not None or not is_matched
+        if window_ns is not None:
+            at = end if end is not None or is_matched else _ns(kick, "start_ns")
+            if at is None or kick.get("clock_domain") != clock_domain:
+                usable = False
+            elif not lo <= at < hi:
+                continue
+        if not usable:
+            invalid += 1
+            numerator_known = numerator_known and not is_matched
+        elif is_matched:
+            matched += 1
+            matched_sum += duration or 0
+            all_attributed = all_attributed and _is_attributed(kick)
+        else:
+            unmatched += 1
+            unmatched_sum += duration or 0
+
+    frames_ok = bool(frame_count) and numerator_known
+    return {
+        "normalization": "per_kick" if window_ns is None else "per_frame",
+        "window_ns": None if window_ns is None else [lo, hi],
+        "frame_count": frame_count,
+        "kick_count": matched + unmatched,
+        "matched_kick_count": matched,
+        "unmatched_kick_count": unmatched,
+        "invalid_kick_count": invalid,
+        "kick_sum_ns": matched_sum,
+        "unmatched_kick_sum_ns": unmatched_sum,
+        "kick_sum_semantics": KICK_SUM_SEMANTICS,
+        "ms_per_kick": round(matched_sum / matched / 1e6, 6) if matched else None,
+        "kicks_per_frame": round(matched / frame_count, 6) if frames_ok else None,
+        "ms_per_frame": round(matched_sum / frame_count / 1e6, 6) if frames_ok else None,
+        "attribution": ATTRIBUTED if matched and all_attributed else UNATTRIBUTED,
+        **compute_stage_overlap(*(stage_pair or (None, None))),
     }
 
 
