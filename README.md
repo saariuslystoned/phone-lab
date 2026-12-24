@@ -96,6 +96,7 @@ phonelab lock release --owner ui-session
   (alias `--verified-sha256`) checks before push and again at the destination.
   A pin cannot be combined with `--no-verify-sha256`.
 - `pull` replaces the local file on success and reports `bytes` and `sha256`.
+  `push` does the same in the other direction, on lab devices only (see below).
   `rm-staged` accepts only a single literal filename under `/sdcard/Download/`;
   use its optional digest check to avoid removing a different version.
 
@@ -106,7 +107,7 @@ phonelab lock release --owner ui-session
 - **Driver staging & verification (Tier 2 #7):** `phonelab stage-driver` verifies pure-Python ELF32/ELF64 16 KiB `PT_LOAD` alignment (with Zip-Slip-safe `.apk`/`.adpkg.zip` `.so` scanning) and SHA-256 digests when staging to `/sdcard/Download/` or a debuggable `run-as` container. `phonelab check-maps` inspects `/proc/<pid>/maps` (`run-as` -> `shell` -> `su -c`) and flags SwiftShader/pastel/stock vendor Vulkan fallbacks; `phonelab verify-apk` checks `pm path` + `sha256sum`.
 - **Packaging, resolver, dedupe & locks (Tier 1 #1, #5):** Installable via `pip install -e .` / `pipx install .` (`phonelab` console script + `python3 -m phonelab`), standardized `--json` output, friendly device aliases (`--device lab-alpha`), USB-over-Wi-Fi deduplication, `phonelab connect`, and cooperative exclusive device locking (`phonelab lock`) with live busy-process checks.
 - **Unrooted vitals & fault forensics (Tier 1 #2, Tier 2 #6):** `phonelab vitals` and `phonelab bench` collect battery/power (mW/mJ), HAL thermal zones, `SurfaceFlinger --latency`, `gfxinfo framestats`, and GPU devfreq with `--wait-cool`, `--require-unplugged`, `--taskset`, and brightness save/restore; `phonelab faults` captures before/after `logcat`/`dropbox`/kernel/PVR deltas and preflight stuck-GPU checks.
-- **Bounded device commands:** `phonelab exec --lock-owner <owner> -- <cmd>` runs a device shell command on a `role: "lab"` device under a lease you hold, with device-side and host-side timeouts and a liveness watchdog that reports a wedged device in about 35 s. Personal and unlisted devices are refused with exit `3` before the command starts. Exit codes and flags: [docs/workflow-recipes.md](docs/workflow-recipes.md).
+- **Bounded device commands:** `phonelab exec --lock-owner <owner> -- <cmd>` runs a device shell command on a `role: "lab"` device under a lease you hold, with device-side and host-side timeouts and a liveness watchdog that reports a wedged device in about 35 s. Personal and unlisted devices are refused with exit `3` before the command starts. A run that times out or is interrupted leaves no process behind on the device. `phonelab push <file> /data/local/tmp/ --lock-owner <owner>` copies a file through the same gates and replaces the target only after its SHA-256 matched. Exit codes and flags: [docs/workflow-recipes.md](docs/workflow-recipes.md).
 
 Other agents' emulators, phones, and phone-lab instances can share the
 machine: phone-lab never picks an `emulator-*` device on its own, and with

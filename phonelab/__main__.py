@@ -1,4 +1,4 @@
-"""CLI: `python3 -m phonelab devices | connect | lock | exec | inventory | vitals | bench | faults | telemetry | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
+"""CLI: `python3 -m phonelab devices | connect | lock | exec | inventory | vitals | bench | faults | telemetry | capture | record | ssim | tree | marks | tap | double-tap | drag | swipe | key | launch | force-stop | dismiss-modals | stage-driver | push | pull | rm-staged | check-maps | verify-apk | serve | cua demo | trace | trail`."""
 from __future__ import annotations
 
 import argparse
@@ -45,6 +45,11 @@ from .lock import (
     run_under_lock,
 )
 from .provisioning import handle_provisioning_cli, register_provisioning_cli
+from .push_cmd import (
+    handle_push_cli,
+    refuse_before_resolve as refuse_push_before_resolve,
+    usage_error as push_usage_error,
+)
 from .record import handle_record_cli, register_record_cli
 from .registry import (
     EXIT_CODES,
@@ -306,6 +311,7 @@ def build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
         register_typed_command(lck_sub, TYPED_SPECS_BY_PATH[("lock", lock_sub_name)], parents=[device])
 
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("exec",)], parents=[device])
+    register_typed_command(sub, TYPED_SPECS_BY_PATH[("push",)], parents=[device])
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("inventory",)], parents=[device])
     register_typed_command(sub, TYPED_SPECS_BY_PATH[("tree",)], parents=[device])
 
@@ -836,6 +842,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         refused = refuse_before_resolve(args)
         if refused is not None:
             return refused
+    if args.command == "push":
+        problem = push_usage_error(args)
+        if problem:
+            return _emit_error(args, problem, code=2, command="push", reason="invalid_argument", retryable=False)
+        refused = refuse_push_before_resolve(args)
+        if refused is not None:
+            return refused
     if args.command == "cua" and not args.driver:
         return _emit_error(args, "--driver PATH (or PHONELAB_CUA_DRIVER) is required", code=2)
     if args.command == "trail":
@@ -864,6 +877,11 @@ def _dispatch(args: argparse.Namespace) -> int:
             return handle_exec_cli(adb, args)
         except AdbError as exc:
             return _emit_error(args, str(exc), code=1, adb=adb, command="exec", reason="adb_error", retryable=False)
+    if args.command == "push":
+        try:
+            return handle_push_cli(adb, args)
+        except AdbError as exc:
+            return _emit_error(args, str(exc), code=1, adb=adb, command="push", reason="adb_error", retryable=False)
     if args.command == "inventory":
         displays = [to_json(d) for d in inventory(adb)]
         if args.json:

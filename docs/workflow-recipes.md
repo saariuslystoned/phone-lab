@@ -10,7 +10,7 @@ Authoritative safety rules injected byte-identically into `skills/phone-lab/SKIL
 `AGENTS.md` by `tools/gen_agent_guide.py`.
 
 <!-- BEGIN:SAFETY_CONTRACT -->
-- `PL-SAFE-01`: **Authorization & role:** Ask when target or workload authority is missing. Unlisted devices default to `role: "personal"`; unknown roles fail closed (exit `3`). Destructive ops, provisioning, fastboot, `lock run` child commands, and `exec` are `lab`-role only.
+- `PL-SAFE-01`: **Authorization & role:** Ask when target or workload authority is missing. Unlisted devices default to `role: "personal"`; unknown roles fail closed (exit `3`). Destructive ops, provisioning, fastboot, `lock run` child commands, `exec`, and `push` are `lab`-role only.
 - `PL-SAFE-02`: **Unambiguous selection:** Pass explicit `--device <alias>`, `--model <model>`, or `--serial <serial>` when multiple devices attach. Never implicitly select `emulator-*`, mix conflicting selectors, or log/commit real serials or local paths.
 - `PL-SAFE-03`: **Single-host leases:** Use `lock run` for bounded work and `lock acquire --session` (renew/release) for multi-turn ownership. Never bypass active leases or covered mutations with raw `adb`, expose tokens, or alter security settings/Play Protect/PIN keyguards.
 - `PL-SAFE-04`: **Journals & recovery:** Preserve owner edits and journal restoration bounds (never promise restoration of uncovered mutations). Stop on quarantine; inspect `lock status` and use `lock reconcile` after verifying idle state.
@@ -174,6 +174,10 @@ python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
 - One argument after `--` is a device shell script; several arguments are one command, quoted verbatim.
 - The device sends SIGTERM at `--timeout` and SIGKILL `--kill-after` later; the host stops waiting at
   `--timeout` + `--host-grace`. Failed side-channel probes end a wedged run in about 35 s by default.
+- An aborted run (timeout, stall, lost lease, Ctrl-C, SIGTERM) leaves no process behind, whatever process
+  group it moved to; `remote_cleanup` reports the outcome. If the connection breaks, the device still ends
+  the command at `--timeout`. Background processes survive a normal exit; an abort spares only those that
+  were detached with `setsid`.
 - Read `status` in the JSON result. A device command's own exit code passes through and can equal
   any code below, so the process exit code alone is ambiguous.
 
@@ -189,6 +193,32 @@ python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 \
 `--recover-reboot` reboots on `device_hung` only, after checking the role and the lease again; the run
 still exits `32`, with the outcome in `recovery`. The `faults` snapshot has no baseline, so its entries
 can predate the command.
+
+### File transfer (`push`, `pull`)
+
+`push` copies one host file to a lab device. It passes the same gates as `exec`: the exact serial listed as
+`role: "lab"`, then a lease you already hold:
+
+```bash
+python3 -m phonelab --device <alias> push ./bench /data/local/tmp/ --lock-owner <owner> --json
+```
+
+- Targets are plain file paths below `/data/local/tmp/` or `/sdcard/Download/`; a trailing `/` keeps the
+  local file name. Any other path, `..`, and symlinks on the device are refused before anything is written.
+- The copy replaces the target only after its SHA-256 matched, so an aborted push leaves the old file or the
+  complete new one. File modes are kept.
+- `--timeout` (default 120 s) limits the whole push; add `--renew-lease` for large files.
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `ok` | `0` | The target holds the verified file; see `bytes` and `sha256`. |
+| `failed` | `1` | The copy failed, or its SHA-256 does not match (`reason` says which). |
+| `role_denied` / `path_denied` | `3` | The device or the target path is not allowed; nothing was written. |
+| `lock_error` | `4` | No matching lease (nothing ran), or the lease was lost and the push was stopped. |
+| `timeout_killed` / `device_hung` | `30` / `32` | The push was stopped; `remote_cleanup` covers the partial copy. |
+
+`pull <remote_path> <local_path>` copies the other way. It only reads from the device, so it works for every
+role and takes a short lease by itself.
 
 ## 8. Structured Owner Handoffs (`exit 20`)
 

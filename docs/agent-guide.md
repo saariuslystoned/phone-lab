@@ -6,8 +6,8 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 (schema `phonelab.cli-schema.v1`, result envelope `phonelab.result.v1`, invocation metrics `phonelab.invocation.v1`).
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
-Catalog summary: **47** commands (**17** typed, **30** compat).
-Describe fingerprint (SHA-256): `3c82eda758939ebbe8ed70dd593ae8b55ad5f1d9fa3ca62b6d4d74bc3bc0521a`.
+Catalog summary: **48** commands (**18** typed, **30** compat).
+Describe fingerprint (SHA-256): `5c72f3faa84b622ee46bbe952a20ff9d364058629621adce0a35e23af8593e5f`.
 
 ## Safety Boundaries
 
@@ -38,9 +38,9 @@ Describe fingerprint (SHA-256): `3c82eda758939ebbe8ed70dd593ae8b55ad5f1d9fa3ca62
 | `3` | refused, assertion failure, stale ref, fault detected, or wedge detected |
 | `4` | lock contention, busy process, quarantine, or power/thermal gate |
 | `20` | reserved for structured owner handoffs (WAIT_UNLOCK, WAIT_AUTH, WAIT_USB_REPLUG, WAIT_RSA, WAIT_SETUP_WIZARD, WAIT_RESTORE) |
-| `30` | `exec`: device command exceeded --timeout and was killed (timeout_killed) |
+| `30` | `exec`, `push`: --timeout expired and the command was killed (timeout_killed) |
 | `31` | `exec`: device command was silent past --stall-timeout and was killed (stall_timeout) |
-| `32` | `exec`: device stopped answering liveness probes (device_hung) |
+| `32` | `exec`, `push`: device stopped answering liveness probes (device_hung) |
 
 Reserved owner handoff exit code: `20`.
 
@@ -77,6 +77,7 @@ Reserved owner handoff exit code: `20`.
 | `patch-init-boot` | `compat` | `control` | no | no | no | `0`, `1`, `2` | inspect or add a lab key overlay to an unsigned v4 image |
 | `provision-android` | `compat` | `control` | yes | yes | no | `0`, `1`, `2` | complete setup on an authenticated Android lab device |
 | `pull` | `typed` | `observation` | yes | no | yes | `0`, `1`, `2`, `4` | copy a device file to the host and report SHA-256 |
+| `push` | `typed` | `interaction` | yes | yes | yes | `0`, `1`, `2`, `3`, `4`, `30`, `32` | copy one host file to the device under a held lease and verify its SHA-256 (lab devices only) |
 | `record` | `typed` | `observation` | yes | no | no | `0`, `1`, `2`, `3` | record a verified screenrecord MP4 clip from a display |
 | `rm-staged` | `compat` | `verification` | yes | yes | yes | `0`, `1`, `2`, `3`, `4` | remove one file from /sdcard/Download/ |
 | `serve` | `compat` | `observation` | yes | no | no | `0`, `1`, `2` | run the live multi-display viewer |
@@ -254,6 +255,17 @@ copy a device file to the host and report SHA-256.
 | --- | --- | --- | --- | --- | --- |
 | `<remote_path>` | `str` | yes | — | — | — |
 | `<local_path>` | `str` | yes | — | — | — |
+
+### `push`
+
+copy one host file to the device under a held lease and verify its SHA-256 (lab devices only).
+
+| Argument | Kind | Required | Default | Choices | Help |
+| --- | --- | --- | --- | --- | --- |
+| `<local_path>` | `str` | yes | — | — | host file to copy |
+| `<remote_path>` | `str` | yes | — | — | target below /data/local/tmp/ or /sdcard/Download/; a trailing / keeps the local file name |
+| `--timeout` | `float` | no | `120.0` | — | limit in seconds for the copy and its check before it is stopped (default 120) |
+| `--renew-lease` | `bool` | no | `false` | — | keep the held lease renewed during the copy |
 
 ### `record`
 
