@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from .adb import redact_text
 from .evidence import VALID_CLAIMS, VALID_EVIDENCE_TIERS, VALID_VERDICTS
 from .faults import diff_fault_snapshots
+from .journal import StateResult
 from .vitals import redact_obj, summarize_vitals
 
 RECEIPT_SCHEMA = "phonelab.session-receipt.v1"
@@ -41,6 +42,8 @@ VALID_TEARDOWN_DISPOSITIONS = frozenset(
         "failed",
     }
 )
+# Dispositions that admit teardown did not finish; the only ones valid with an incomplete required check.
+_INCOMPLETE_TEARDOWN_DISPOSITIONS = frozenset({"wait_restore", "quarantined", "failed"})
 VALID_REDACTION_STATUSES = frozenset({"redacted", "partial", "unredacted"})
 VALID_ARTIFACT_VISIBILITIES = frozenset({"private", "redacted_public"})
 
@@ -169,6 +172,19 @@ def _normalize_artifacts(
     return out
 
 
+def _normalize_state_checks(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Rebuild results from their closed vocabulary; any extra field, such as a baseline, is refused."""
+    results = [StateResult.from_record(item) for item in items]
+    if not results:
+        raise ValueError("state_checks must not be empty; omit it when no check was recorded")
+    if len({r.check_id for r in results}) != len(results):
+        raise ValueError("state results must have unique check ids")
+    return {
+        "complete": not any(r.blocks_completion for r in results),
+        "results": [r.to_record() for r in results],
+    }
+
+
 def _iso_utc(epoch: float | None) -> str | None:
     if epoch is None or isinstance(epoch, bool):
         return None
@@ -197,10 +213,13 @@ def build_session_receipt(
     redaction_status: str = "redacted",
     redaction_rules: Sequence[str] = ("serial", "tcp_endpoint", "adb_tls", "host_path"),
     raw_artifacts_private: bool = True,
+    state_checks: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a versioned `phonelab.session-receipt.v1` dictionary.
 
-    Raw artifacts remain private by default (`raw_artifacts_private=True`).
+    Raw artifacts remain private by default (`raw_artifacts_private=True`). `state_checks` takes the
+    redacted results from `journal.complete_state_checks` or `finalize_journal`; the receipt has a
+    `state_checks` section only when it is given.
     """
     oid = _validate_run_id(run_id)
     if not str(workload).strip():
@@ -224,6 +243,17 @@ def build_session_receipt(
 
     norm_artifacts = _normalize_artifacts(artifacts)
     norm_claims = [_normalize_claim(c) for c in (verification_claims or ())]
+
+    norm_state = _normalize_state_checks(state_checks) if state_checks is not None else None
+    if (
+        norm_state is not None
+        and not norm_state["complete"]
+        and teardown_disposition not in _INCOMPLETE_TEARDOWN_DISPOSITIONS
+    ):
+        raise ValueError(
+            f"a required state check is not restored; teardown_disposition must be one of "
+            f"{sorted(_INCOMPLETE_TEARDOWN_DISPOSITIONS)}"
+        )
 
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
@@ -253,6 +283,8 @@ def build_session_receipt(
             "rules_applied": [str(r) for r in redaction_rules],
         },
     }
+    if norm_state is not None:
+        receipt["state_checks"] = norm_state
     return redact_obj(receipt)
 
 
@@ -291,6 +323,10 @@ def format_session_summary(receipt: Mapping[str, Any]) -> str:
         lines.append("verification: " + "; ".join(claim_bits))
     else:
         lines.append("verification: none")
+    state = receipt.get("state_checks")
+    if state:
+        bits = "; ".join(f"{r['check_id']} {r['category']}={r['status']}" for r in state["results"])
+        lines.append(f"state_checks: {'complete' if state['complete'] else 'incomplete'} ({bits})")
     lines.append(
         f"teardown: {teardown.get('disposition')} (unresolved_journal={bool(teardown.get('unresolved_journal'))})"
     )

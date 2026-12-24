@@ -13,6 +13,9 @@ Design invariants:
 - Uncertain recovery retains the journal and fails closed with `OwnerHandoff(WAIT_RESTORE)` (exit 20).
 - Nested `lock run` inside a persistent `--session` lease opens a child journal that restores
   only its own changes back to the outer session's applied values and NEVER finalizes the outer session.
+- State checks observe a closed non-root allowlist and never write to the device. Raw baselines stay in
+  the journal; results carry only a redacted status, and a required check that is not `restored`
+  retains the journal and hands off to the owner (exit 20).
 """
 from __future__ import annotations
 
@@ -21,12 +24,18 @@ import os
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .adb import AdbError, redact_text
-from .handoff import MAX_CONFIRMATION_ATTEMPTS, WAIT_RESTORE, OwnerHandoff, confirm_once_or_handoff
+from .handoff import (
+    MAX_CONFIRMATION_ATTEMPTS,
+    WAIT_RESTORE,
+    WAIT_UNLOCK,
+    OwnerHandoff,
+    confirm_once_or_handoff,
+)
 
 JOURNAL_SCHEMA = "phonelab.session-journal.v1"
 DEFAULT_DEVICE_ROLE = "personal"
@@ -164,6 +173,178 @@ MUTATION_SPECS: dict[str, MutationSpec] = {
 }
 
 COVERED_MUTATION_KINDS = frozenset(MUTATION_SPECS.keys())
+
+STATE_CHECK_SCHEMA = "phonelab.state-check.v1"
+STATE_RESULT_SCHEMA = "phonelab.state-result.v1"
+MAX_STATE_CHECKS = 32
+
+STATE_RESTORED = "restored"
+STATE_DRIFTED = "drifted"
+STATE_UNVERIFIABLE = "unverifiable"
+STATE_UNSUPPORTED = "unsupported"
+VALID_STATE_STATUSES: tuple[str, ...] = (
+    STATE_RESTORED,
+    STATE_DRIFTED,
+    STATE_UNVERIFIABLE,
+    STATE_UNSUPPORTED,
+)
+_OBSERVED = "observed"
+
+_AUDIO_STREAMS: dict[int, str] = {1: "system", 2: "ring", 3: "music", 4: "alarm", 5: "notification"}
+
+# The closed allowlist: category -> target -> the one read-only command that observes it.
+# `gpu_health` runs the fixed `faults.check_stuck_gpu` probes instead of a single command.
+_STATE_CHECK_ARGV: dict[str, dict[str, tuple[str, ...]]] = {
+    "settings": {
+        f"{namespace}/{key}": ("settings", "get", namespace, key)
+        for namespace, key in (
+            ("system", "screen_brightness"),
+            ("system", "screen_brightness_mode"),
+            ("system", "screen_off_timeout"),
+            ("system", "accelerometer_rotation"),
+            ("system", "user_rotation"),
+            ("system", "min_refresh_rate"),
+            ("system", "peak_refresh_rate"),
+            ("system", "volume_music_mute"),
+            ("global", "stay_on_while_plugged_in"),
+            ("global", "low_power"),
+            ("global", "window_animation_scale"),
+            ("global", "transition_animation_scale"),
+            ("global", "animator_duration_scale"),
+            ("global", "enable_gpu_debug_layers"),
+            ("global", "gpu_debug_app"),
+            ("global", "gpu_debug_layers"),
+        )
+    },
+    "debug_gpu_props": {
+        prop: ("getprop", prop)
+        for prop in (
+            "debug.egl.hw",
+            "debug.gles.layers",
+            "debug.hwui.overdraw",
+            "debug.hwui.profile",
+            "debug.hwui.renderer",
+            "debug.renderengine.backend",
+            "debug.vulkan.layers",
+        )
+    },
+    "audio_volume": {
+        stream: ("settings", "get", "system", f"volume_{stream}_speaker") for stream in _AUDIO_STREAMS.values()
+    },
+    "driver_binding_identity": {
+        "egl_hal": ("getprop", "ro.hardware.egl"),
+        "vulkan_hal": ("getprop", "ro.hardware.vulkan"),
+        "updatable_driver": ("getprop", "ro.gfx.driver.0"),
+    },
+    # Covers the device shell environment only; a non-root shell cannot read another app's environment.
+    "hud_env_absence": {
+        key: ("env",) for key in ("DXVK_HUD", "GALLIUM_HUD", "MANGOHUD", "MANGOHUD_CONFIG", "VK_INSTANCE_LAYERS")
+    },
+    "gpu_health": {"gpu": ()},
+    "screen_lock_observation": {"keyguard": ("dumpsys", "window", "policy")},
+}
+VALID_STATE_CHECK_CATEGORIES = frozenset(_STATE_CHECK_ARGV)
+
+# These categories assert a fixed good state; every other category compares with its baseline.
+_REQUIRED_STATE: dict[str, str] = {"hud_env_absence": "absent", "gpu_health": "healthy"}
+
+_CHECK_ID_RE = re.compile(r"sc-[1-9][0-9]{0,2}")
+_KEYGUARD_SHOWING_RE = re.compile(r"^\s*showing=(true|false)\b", re.M)
+_STATE_UNSUPPORTED_RE = re.compile(r"can't find service|inaccessible or not found|unknown command", re.I)
+_GPU_HEALTH_SAMPLES = 3
+_GPU_HEALTH_INTERVAL_S = 0.5
+
+
+@dataclass(frozen=True)
+class StateCheck:
+    """One allowlisted observation. Error messages never repeat the rejected input."""
+
+    check_id: str
+    category: str
+    target: str
+    required: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.check_id, str) or not _CHECK_ID_RE.fullmatch(self.check_id):
+            raise ValueError("state check id is malformed")
+        if not isinstance(self.category, str) or self.category not in _STATE_CHECK_ARGV:
+            raise ValueError(f"unknown state check category; expected one of {sorted(_STATE_CHECK_ARGV)}")
+        if not isinstance(self.target, str) or self.target not in _STATE_CHECK_ARGV[self.category]:
+            raise ValueError(
+                f"{self.category} target is not allowlisted; expected one of "
+                f"{sorted(_STATE_CHECK_ARGV[self.category])}"
+            )
+        if not isinstance(self.required, bool):
+            raise ValueError("state check 'required' must be a boolean")
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, Any], *, check_id: str) -> StateCheck:
+        """Parse a caller spec: `category`, `target`, and optional `required` (default true) and `schema`."""
+        if not isinstance(spec, Mapping) or not {"category", "target"} <= set(spec):
+            raise ValueError("state check spec must be an object with 'category' and 'target'")
+        if set(spec) - {"schema", "category", "target", "required"}:
+            raise ValueError("state check spec has unsupported fields; checks only observe state")
+        if spec.get("schema", STATE_CHECK_SCHEMA) != STATE_CHECK_SCHEMA:
+            raise ValueError(f"state check schema must be {STATE_CHECK_SCHEMA}")
+        target = spec["target"]
+        if spec["category"] == "audio_volume" and type(target) is int:
+            target = _AUDIO_STREAMS.get(target)
+        return cls(check_id, spec["category"], target, spec.get("required", True))
+
+    @property
+    def argv(self) -> tuple[str, ...]:
+        return _STATE_CHECK_ARGV[self.category][self.target]
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "schema": STATE_CHECK_SCHEMA,
+            "check_id": self.check_id,
+            "category": self.category,
+            "target": self.target,
+            "required": self.required,
+        }
+
+
+@dataclass(frozen=True)
+class StateResult:
+    """Exportable outcome of one check: a redacted status with no target or observed value."""
+
+    check_id: str
+    category: str
+    required: bool
+    status: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.check_id, str) or not _CHECK_ID_RE.fullmatch(self.check_id):
+            raise ValueError("state result id is malformed")
+        if not isinstance(self.category, str) or self.category not in _STATE_CHECK_ARGV:
+            raise ValueError("state result category is unknown")
+        if not isinstance(self.required, bool):
+            raise ValueError("state result 'required' must be a boolean")
+        if self.status not in VALID_STATE_STATUSES:
+            raise ValueError(f"state result status must be one of {VALID_STATE_STATUSES}")
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> StateResult:
+        fields = {"schema", "check_id", "category", "required", "status"}
+        if not isinstance(record, Mapping) or set(record) != fields:
+            raise ValueError(f"state result must have exactly the fields {sorted(fields)}")
+        if record["schema"] != STATE_RESULT_SCHEMA:
+            raise ValueError(f"state result schema must be {STATE_RESULT_SCHEMA}")
+        return cls(record["check_id"], record["category"], record["required"], record["status"])
+
+    @property
+    def blocks_completion(self) -> bool:
+        return self.required and self.status != STATE_RESTORED
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "schema": STATE_RESULT_SCHEMA,
+            "check_id": self.check_id,
+            "category": self.category,
+            "required": self.required,
+            "status": self.status,
+        }
 
 
 def journal_path_for(lock_dir: Path, device: str) -> Path:
@@ -1142,6 +1323,296 @@ def set_wake(adb: Any, awake: bool, **kwargs: Any) -> dict[str, Any]:
     return apply_journaled_mutation(adb, "wake", "Awake" if awake else "Asleep", **kwargs)
 
 
+class _ReadOnlyShell:
+    """Shell handle that forwards only the exact observation commands, whatever the device role."""
+
+    def __init__(self, adb: Any) -> None:
+        from .faults import _DEVFREQ_PROBE
+
+        self._adb = adb
+        self._allowed = {argv for targets in _STATE_CHECK_ARGV.values() for argv in targets.values() if argv}
+        self._allowed |= {(_DEVFREQ_PROBE + "; true",), ("cat", "/proc/pvr/gpu00/debug_dump")}
+
+    def shell(self, *args: str, timeout: float = 15) -> str:
+        from .lock import LockError
+
+        if args not in self._allowed:
+            raise LockError(
+                "state checks only observe the device; refusing any other command",
+                reason="mutation_refused",
+                retryable=False,
+                exit_code=3,
+            )
+        return self._adb.shell(*args, timeout=timeout)
+
+
+def _observe_gpu_health(shell: _ReadOnlyShell) -> tuple[str, str | None]:
+    from .faults import check_stuck_gpu
+
+    report = check_stuck_gpu(shell, samples=_GPU_HEALTH_SAMPLES, interval_s=_GPU_HEALTH_INTERVAL_S)
+    if report["wedged"]:
+        return _OBSERVED, "wedged"
+    samples = report["gpu_samples"]
+    freq_proven = len(samples) == _GPU_HEALTH_SAMPLES and all(
+        s.get("cur_freq") is not None and s.get("max_freq") for s in samples
+    )
+    # "No fault found" is not health when the probes could not read anything.
+    if freq_proven or report["pvr"].get("readable"):
+        return _OBSERVED, "healthy"
+    return STATE_UNVERIFIABLE, None
+
+
+def _observe_state(adb: Any, check: StateCheck) -> tuple[str, str | None]:
+    """Return `("observed", value)`, or `("unverifiable" | "unsupported", None)`. `""` means unset."""
+    if adb is None or not hasattr(adb, "shell"):
+        return STATE_UNVERIFIABLE, None
+    shell = _ReadOnlyShell(adb)
+    try:
+        if check.category == "gpu_health":
+            return _observe_gpu_health(shell)
+        text = (shell.shell(*check.argv, timeout=10) or "").strip()
+    except Exception as exc:
+        return (STATE_UNSUPPORTED if _STATE_UNSUPPORTED_RE.search(str(exc)) else STATE_UNVERIFIABLE), None
+    if _STATE_UNSUPPORTED_RE.search(text):
+        return STATE_UNSUPPORTED, None
+
+    if check.category == "screen_lock_observation":
+        showing = set(_KEYGUARD_SHOWING_RE.findall(text))
+        if len(showing) != 1:
+            return (STATE_UNVERIFIABLE if showing else STATE_UNSUPPORTED), None
+        return _OBSERVED, "locked" if showing == {"true"} else "unlocked"
+    if check.category == "hud_env_absence":
+        keys = {line.partition("=")[0] for line in text.splitlines() if "=" in line}
+        if "PATH" not in keys:
+            return STATE_UNVERIFIABLE, None
+        return _OBSERVED, "present" if check.target in keys else "absent"
+    if check.category == "debug_gpu_props":
+        return _OBSERVED, text
+    if check.category == "driver_binding_identity":
+        return (_OBSERVED, text) if text else (STATE_UNSUPPORTED, None)
+    # `settings get` prints `null` for an unset key, so empty output is not a value.
+    if not text:
+        return STATE_UNVERIFIABLE, None
+    if text == "null":
+        return (STATE_UNSUPPORTED, None) if check.category == "audio_volume" else (_OBSERVED, "")
+    return _OBSERVED, text
+
+
+def _load_state_checks(jdata: Mapping[str, Any]) -> list[tuple[dict[str, Any], StateCheck]]:
+    """Revalidate journaled checks against the allowlist; raises `ValueError` when any is malformed."""
+    entries = jdata.get("state_checks", [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ValueError("journaled state checks are malformed")
+    return [
+        (e, StateCheck(e.get("check_id"), e.get("category"), e.get("target"), e.get("required")))  # type: ignore[arg-type]
+        for e in entries
+    ]
+
+
+def _evaluate_state_checks(adb: Any, checks: Sequence[tuple[dict[str, Any], StateCheck]]) -> list[StateResult]:
+    results: list[StateResult] = []
+    for entry, check in checks:
+        status = entry.get("baseline_status")
+        if status == _OBSERVED:
+            status, live = _observe_state(adb, check)
+            if status == _OBSERVED:
+                expected = _REQUIRED_STATE.get(check.category, entry.get("baseline_value"))
+                status = STATE_RESTORED if live == expected else STATE_DRIFTED
+        elif status != STATE_UNSUPPORTED:
+            status = STATE_UNVERIFIABLE
+        results.append(StateResult(check.check_id, check.category, check.required, status))
+    return results
+
+
+def _state_check_handoff(key: str, jdata: Mapping[str, Any], results: Sequence[StateResult]) -> OwnerHandoff | None:
+    """Return the exit-20 handoff for incomplete required checks, or `None` when proof is complete."""
+    blocked = [r for r in results if r.blocks_completion]
+    if not blocked:
+        return None
+    # A required screen check starts unlocked, so drift means the screen is locked now.
+    locked = any(r.category == "screen_lock_observation" and r.status == STATE_DRIFTED for r in blocked)
+    listing = ", ".join(f"{r.check_id} {r.category}={r.status}" for r in blocked)
+    return OwnerHandoff(
+        WAIT_UNLOCK if locked else WAIT_RESTORE,
+        device=key,
+        explanation=f"Required state check(s) are not restored: {listing}. Baselines are in the private journal.",
+        resume_instruction=(
+            f"Unlock device '{key}' by hand, then retry the same command, or run "
+            f"`phonelab lock reconcile --device-key {key} --owner <owner> --reason \"verified state\"` "
+            f"if the lease has ended."
+        )
+        if locked
+        else None,
+        details={
+            "journal_id": jdata.get("journal_id"),
+            "role": jdata.get("role"),
+            "blocked_checks": [r.to_record() for r in blocked],
+        },
+    )
+
+
+def record_state_checks(
+    device: str,
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    adb: Any,
+    owner: str | None = None,
+    token: str | None = None,
+    generation: int | None = None,
+    journal_id: str | None = None,
+    lock_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Observe and journal baselines for allowlisted checks, before the session changes those settings.
+
+    A required check is refused when its baseline is unreadable or already bad, because it could never
+    complete. Returns the check records without baselines.
+    """
+    from .lock import (
+        LockError,
+        _ensure_lock_dir,
+        _mutex,
+        _paths_for,
+        _read_env_credentials,
+        _read_json_nofollow,
+        _sanitize_key,
+        _write_json_atomic,
+        resolve_lock_dir,
+    )
+
+    def _refuse(message: str, reason: str, exit_code: int) -> LockError:
+        return LockError(message, reason=reason, retryable=False, exit_code=exit_code)
+
+    if isinstance(specs, (str, bytes, Mapping)) or not isinstance(specs, Sequence) or not specs:
+        raise _refuse("state checks must be a non-empty list of specs", "invalid_state_check", 2)
+    if len(specs) > MAX_STATE_CHECKS:
+        raise _refuse(f"at most {MAX_STATE_CHECKS} state checks are allowed", "invalid_state_check", 2)
+    try:
+        checks = [StateCheck.from_spec(spec, check_id=f"sc-{i}") for i, spec in enumerate(specs, 1)]
+    except ValueError as exc:
+        raise _refuse(str(exc), "invalid_state_check", 2) from None
+
+    key = _sanitize_key(device)
+    resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
+    eff_env = os.environ if env is None else env
+    env_tok, env_gen, env_owner, _ = _read_env_credentials(key, eff_env)
+    eff_tok = token if token is not None else env_tok
+    eff_gen = generation if generation is not None else env_gen
+    eff_owner = owner if owner is not None else env_owner
+    meta_path, mutex_path, _exec_path, _q_path = _paths_for(resolved, key)
+
+    def _validated_journal(jid: str | None) -> tuple[Path, dict[str, Any], int]:
+        lock_data = _read_json_nofollow(meta_path)
+        _validate_lease_for_journal(key, lock_data, owner=eff_owner, token=eff_tok, generation=eff_gen)
+        jpath, jdata = _resolve_target_journal_for_write(resolved, key, journal_id=jid, env=eff_env)
+        if int(jdata.get("generation") or -1) != int((lock_data or {}).get("generation") or -2):
+            raise _refuse("journal generation mismatch", "generation_mismatch", 4)
+        try:
+            existing = _load_state_checks(jdata)
+        except ValueError as exc:
+            raise _refuse(str(exc), "journal_corrupt", 4) from None
+        if len(existing) + len(checks) > MAX_STATE_CHECKS:
+            raise _refuse(f"at most {MAX_STATE_CHECKS} state checks are allowed", "invalid_state_check", 2)
+        names = [(c.category, c.target) for _e, c in existing] + [(c.category, c.target) for c in checks]
+        if len(set(names)) != len(names):
+            raise _refuse("state check is already recorded; its first baseline is kept", "invalid_state_check", 2)
+        mutated = {
+            (ref.get("namespace"), ref.get("key"))
+            for ref in (m.get("setting_ref") or {} for m in jdata.get("mutations") or [])
+        }
+        if any(c.argv[:2] == ("settings", "get") and c.argv[2:] in mutated for c in checks):
+            raise _refuse(
+                "this session already changed a checked setting; record state checks before mutating",
+                "baseline_after_mutation",
+                3,
+            )
+        return jpath, jdata, len(existing)
+
+    with _mutex(mutex_path):
+        _jpath, jdata, _count = _validated_journal(journal_id)
+    jid = str(jdata.get("journal_id") or "")
+
+    # Observe outside the mutex: the GPU probe takes seconds and must not hold up lease heartbeats.
+    hardware_id = read_device_identity(adb, device_key=key)["hardware_id"]
+    expected_hw = str((jdata.get("device_identity") or {}).get("hardware_id") or "")
+    if expected_hw and hardware_id != expected_hw:
+        raise OwnerHandoff(
+            WAIT_RESTORE,
+            device=key,
+            explanation="Connected device identity does not match the active session journal.",
+            details={"journal_id": jid},
+        )
+    baselines = [_observe_state(adb, check) for check in checks]
+    for check, (status, value) in zip(checks, baselines):
+        if not check.required:
+            continue
+        if check.category == "screen_lock_observation" and value == "locked":
+            raise OwnerHandoff(WAIT_UNLOCK, device=key, details={"journal_id": jid, "role": jdata.get("role")})
+        if status != _OBSERVED or value != _REQUIRED_STATE.get(check.category, value):
+            raise _refuse(
+                f"required {check.category} check has no usable baseline "
+                f"({status if status != _OBSERVED else STATE_DRIFTED})",
+                "state_check_baseline",
+                3,
+            )
+
+    with _mutex(mutex_path):
+        # Revalidate: a mutation or finalization may have started while observing.
+        jpath, jdata, count = _validated_journal(jid)
+        records: list[dict[str, Any]] = []
+        for offset, (check, (status, value)) in enumerate(zip(checks, baselines), 1):
+            record = replace(check, check_id=f"sc-{count + offset}").to_record()
+            records.append(record)
+            jdata.setdefault("state_checks", []).append(
+                {**record, "baseline_status": status, "baseline_value": value, "status": None}
+            )
+        if not expected_hw and hardware_id:
+            jdata.setdefault("device_identity", {})["hardware_id"] = hardware_id
+        _touch_journal(jdata)
+        _write_json_atomic(jpath, jdata)
+    return records
+
+
+def complete_state_checks(
+    device: str,
+    *,
+    adb: Any,
+    journal_id: str | None = None,
+    lock_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Proof gate: re-observe journaled checks and return redacted results.
+
+    Raises `OwnerHandoff` (exit 20) unless every required check is `restored`. Never writes to the
+    device or the journal; `finalize_journal` applies the same gate during teardown and recovery.
+    """
+    from .lock import LockError, _sanitize_key, resolve_lock_dir
+
+    key = _sanitize_key(device)
+    eff_env = os.environ if env is None else env
+    # Pick the journal the way `record_state_checks` does, so a nested run never checks its outer session.
+    jid = journal_id or (eff_env.get(ENV_SESSION_JOURNAL_ID) or "").strip() or None
+    if jid is not None:
+        jdata = get_active_journal(key, lock_dir=lock_dir, journal_id=jid)
+    else:
+        active = list_journal_paths(resolve_lock_dir(lock_dir), key)
+        jdata = active[0][1] if active else None
+    if jdata is None or not jdata.get("state_checks"):
+        raise _d6_journal_refusal("journal_required", f"no journaled state checks for device {key}; nothing is proven")
+    try:
+        checks = _load_state_checks(jdata)
+    except ValueError as exc:
+        raise LockError(str(exc), reason="journal_corrupt", retryable=False) from None
+    expected_hw = str((jdata.get("device_identity") or {}).get("hardware_id") or "")
+    if expected_hw and read_device_identity(adb, device_key=key)["hardware_id"] != expected_hw:
+        adb = None  # The wrong device proves nothing: every check becomes unverifiable.
+    results = _evaluate_state_checks(adb, checks)
+    handoff = _state_check_handoff(key, jdata, results)
+    if handoff is not None:
+        raise handoff
+    return [r.to_record() for r in results]
+
+
 def _remove_owned_file(
     entry: dict[str, Any],
     adb: Any,
@@ -1356,11 +1827,18 @@ def finalize_journal(
         owned_files: list[dict[str, Any]] = list(jdata.get("owned_files") or [])
         expected_hw = str((jdata.get("device_identity") or {}).get("hardware_id") or "")
         recorded_boot = str(jdata.get("boot_id") or "")
+        state_checks: list[tuple[dict[str, Any], StateCheck]] = []
+        state_checks_malformed = False
+        try:
+            state_checks = _load_state_checks(jdata)
+        except ValueError:
+            state_checks_malformed = True
 
     needs_device = (
         any(m.get("state") not in _TERMINAL_MUTATION_STATES for m in mutations)
         or any(not p.get("stopped") and p.get("kind") == "device" for p in owned_procs)
         or any(not f.get("removed") and f.get("scope") == "device" for f in owned_files)
+        or any(check.required or adb is not None for _entry, check in state_checks)
     )
 
     current_boot_id = ""
@@ -1529,6 +2007,13 @@ def finalize_journal(
         else:
             uncertain_items.append(f"file:{fentry.get('path')}:{note}")
 
+    # Observe state checks only after every restore above has finished.
+    if state_checks_malformed:
+        uncertain_items.append("state_checks:malformed")
+    state_results = _evaluate_state_checks(adb, state_checks)
+    for (entry, _check), result in zip(state_checks, state_results):
+        entry["status"] = result.status
+
     # Step 7: Persist finalized removal OR retain with WAIT_RESTORE (exit 20).
     with _mutex(mutex_path):
         jdata = _read_json_nofollow(jpath)
@@ -1537,6 +2022,8 @@ def finalize_journal(
         jdata["mutations"] = mutations
         jdata["owned_processes"] = owned_procs
         jdata["owned_files"] = owned_files
+        if state_checks:
+            jdata["state_checks"] = [entry for entry, _check in state_checks]
         _touch_journal(jdata)
         if uncertain_items:
             reason_msg = f"incomplete recovery: {', '.join(uncertain_items[:5])}"
@@ -1555,6 +2042,12 @@ def finalize_journal(
                     "owner_edits_preserved": owner_edits_preserved,
                 },
             )
+        state_handoff = _state_check_handoff(key, jdata, state_results)
+        if state_handoff is not None:
+            jdata["status"] = "wait_restore"
+            jdata["wait_restore_reason"] = state_handoff.explanation
+            _write_json_atomic(jpath, jdata)
+            raise state_handoff
         jdata["status"] = "finalized"
         jdata["wait_restore_reason"] = None
         summary = {
@@ -1570,6 +2063,8 @@ def finalize_journal(
             "reboot_invalidated_count": reboot_invalidated_count,
             "files_removed": files_removed,
         }
+        if state_results:
+            summary["state_checks"] = [r.to_record() for r in state_results]
         _assert_not_symlink(jpath)
         jpath.unlink(missing_ok=True)
         return summary
