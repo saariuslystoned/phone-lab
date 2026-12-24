@@ -1,0 +1,14 @@
+{
+  "schema": "phonelab.proof-manifest.v1",
+  "entries": [
+    {
+      "relative_path": "tools/example_cooldown.py",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "operation": "vitals",
+      "reason": "missing_capability",
+      "linked_issue": "#123",
+      "owner": "example-owner",
+      "expiry": "2027-03-31T00:00:00Z"
+    }
+  ]
+}
