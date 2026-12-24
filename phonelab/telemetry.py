@@ -2025,8 +2025,12 @@ def run_telemetry(
     wall_time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
     incident_sleep_fn: Callable[[float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Run the telemetry acquisition and stall-watchdog loop, writing `<out_dir>/timeline.jsonl`."""
+    """Run the telemetry acquisition and stall-watchdog loop, writing `<out_dir>/timeline.jsonl`.
+
+    Setting `cancel_event` ends the loop early, including in the middle of a wait between polls.
+    """
     explicit_pkg = _validate_package(package, adb)
     if interval_s <= 0:
         raise TelemetryError("interval must be > 0")
@@ -2124,7 +2128,7 @@ def run_telemetry(
         win_readable_polls = 0
 
     try:
-        while True:
+        while cancel_event is None or not cancel_event.is_set():
             poll_mono = time_fn()
             adb_ok, fg_pkg, screen_state = _collect_app_and_screen(adb, timeout_s=cmd_timeout_s)
             win_adb_ok = adb_ok
@@ -2287,6 +2291,9 @@ def run_telemetry(
                 if package_metadata is not None:
                     record["package_metadata"] = redact_obj(package_metadata, adb)
 
+                if cancel_event is not None and cancel_event.is_set():
+                    break  # Queries cut short by the cancellation would read as a device failure.
+
                 for trig in wd_step["triggers"]:
                     snapshot_window = list(preceding) + [record]
                     bpath = incidents.submit(
@@ -2333,7 +2340,10 @@ def run_telemetry(
                     break
                 sleep_for = min(sleep_for, dur_remaining)
             if sleep_for > 0:
-                sleep_fn(sleep_for)
+                if cancel_event is not None:
+                    cancel_event.wait(sleep_for)
+                else:
+                    sleep_fn(sleep_for)
     except KeyboardInterrupt:
         pass
     finally:

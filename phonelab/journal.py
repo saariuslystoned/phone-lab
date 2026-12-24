@@ -248,6 +248,21 @@ VALID_STATE_CHECK_CATEGORIES = frozenset(_STATE_CHECK_ARGV)
 # These categories assert a fixed good state; every other category compares with its baseline.
 _REQUIRED_STATE: dict[str, str] = {"hud_env_absence": "absent", "gpu_health": "healthy"}
 
+WORKFLOW_COMPLETED = "completed"
+WORKFLOW_THERMAL_ABORT = "thermal_abort"
+WORKFLOW_COOLDOWN_TIMEOUT = "cooldown_timeout"
+WORKFLOW_STAGE_FAILED = "stage_failed"
+WORKFLOW_STAGE_TIMEOUT = "stage_timeout"
+WORKFLOW_LEASE_LOST = "lease_lost"
+VALID_WORKFLOW_VERDICTS: tuple[str, ...] = (
+    WORKFLOW_COMPLETED,
+    WORKFLOW_THERMAL_ABORT,
+    WORKFLOW_COOLDOWN_TIMEOUT,
+    WORKFLOW_STAGE_FAILED,
+    WORKFLOW_STAGE_TIMEOUT,
+    WORKFLOW_LEASE_LOST,
+)
+
 _CHECK_ID_RE = re.compile(r"sc-[1-9][0-9]{0,2}")
 _KEYGUARD_SHOWING_RE = re.compile(r"^\s*showing=(true|false)\b", re.M)
 _STATE_UNSUPPORTED_RE = re.compile(r"can't find service|inaccessible or not found|unknown command", re.I)
@@ -433,7 +448,9 @@ def sanitize_journal_summary(data: Mapping[str, Any]) -> dict[str, Any]:
     )
     procs = data.get("owned_processes") if isinstance(data.get("owned_processes"), list) else []
     files = data.get("owned_files") if isinstance(data.get("owned_files"), list) else []
+    verdict = data.get("workflow_verdict")
     return {
+        **({"workflow_verdict": verdict} if verdict in VALID_WORKFLOW_VERDICTS else {}),
         "journal_id": str(data.get("journal_id") or ""),
         "parent_journal_id": data.get("parent_journal_id"),
         "device": str(data.get("device") or "unknown"),
@@ -1451,6 +1468,84 @@ def _state_check_handoff(key: str, jdata: Mapping[str, Any], results: Sequence[S
     )
 
 
+def _refuse_unusable_baselines(
+    key: str,
+    checks: Sequence[StateCheck],
+    observed: Sequence[tuple[str, str | None]],
+    *,
+    details: Mapping[str, Any],
+) -> None:
+    """Raise when a required check is locked, unreadable, or already in a bad state."""
+    from .lock import LockError
+
+    for check, (status, value) in zip(checks, observed):
+        if not check.required:
+            continue
+        if check.category == "screen_lock_observation" and value == "locked":
+            raise OwnerHandoff(WAIT_UNLOCK, device=key, details=dict(details))
+        if status != _OBSERVED or value != _REQUIRED_STATE.get(check.category, value):
+            raise LockError(
+                f"required {check.category} check has no usable baseline "
+                f"({status if status != _OBSERVED else STATE_DRIFTED})",
+                reason="state_check_baseline",
+                retryable=False,
+                exit_code=3,
+            )
+
+
+def require_state_preconditions(device: str, checks: Sequence[StateCheck], *, adb: Any) -> list[dict[str, Any]]:
+    """Observe checks once as a start gate, without journaling them, and return redacted outcomes.
+
+    Refuses exactly what `record_state_checks` refuses. `met` means the check was readable and not in a
+    known bad state; categories without a fixed good state have nothing to compare with yet.
+    """
+    from .lock import _sanitize_key
+
+    key = _sanitize_key(device)
+    observed = [_observe_state(adb, check) for check in checks]
+    _refuse_unusable_baselines(key, checks, observed, details={})
+    return [
+        {
+            "check_id": check.check_id,
+            "category": check.category,
+            "required": check.required,
+            "met": status == _OBSERVED
+            and value == _REQUIRED_STATE.get(check.category, value)
+            and not (check.category == "screen_lock_observation" and value == "locked"),
+        }
+        for check, (status, value) in zip(checks, observed)
+    ]
+
+
+def record_workflow_verdict(
+    device: str,
+    verdict: str,
+    *,
+    owner: str,
+    token: str,
+    generation: int,
+    journal_id: str,
+    lock_dir: str | Path | None = None,
+) -> None:
+    """Durably note how a workflow ended before cleanup, so a retained journal still says why."""
+    from .lock import _ensure_lock_dir, _mutex, _paths_for, _read_json_nofollow, _sanitize_key
+    from .lock import _write_json_atomic, resolve_lock_dir
+
+    if verdict not in VALID_WORKFLOW_VERDICTS:
+        raise ValueError(f"workflow verdict must be one of {VALID_WORKFLOW_VERDICTS}")
+    key = _sanitize_key(device)
+    resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
+    meta_path, mutex_path, _exec_path, _q_path = _paths_for(resolved, key)
+    with _mutex(mutex_path):
+        _validate_lease_for_journal(
+            key, _read_json_nofollow(meta_path), owner=owner, token=token, generation=generation
+        )
+        jpath, jdata = _resolve_target_journal_for_write(resolved, key, journal_id=journal_id, env={})
+        jdata["workflow_verdict"] = verdict
+        _touch_journal(jdata)
+        _write_json_atomic(jpath, jdata)
+
+
 def record_state_checks(
     device: str,
     specs: Sequence[Mapping[str, Any]],
@@ -1543,18 +1638,7 @@ def record_state_checks(
             details={"journal_id": jid},
         )
     baselines = [_observe_state(adb, check) for check in checks]
-    for check, (status, value) in zip(checks, baselines):
-        if not check.required:
-            continue
-        if check.category == "screen_lock_observation" and value == "locked":
-            raise OwnerHandoff(WAIT_UNLOCK, device=key, details={"journal_id": jid, "role": jdata.get("role")})
-        if status != _OBSERVED or value != _REQUIRED_STATE.get(check.category, value):
-            raise _refuse(
-                f"required {check.category} check has no usable baseline "
-                f"({status if status != _OBSERVED else STATE_DRIFTED})",
-                "state_check_baseline",
-                3,
-            )
+    _refuse_unusable_baselines(key, checks, baselines, details={"journal_id": jid, "role": jdata.get("role")})
 
     with _mutex(mutex_path):
         # Revalidate: a mutation or finalization may have started while observing.
@@ -2065,6 +2149,8 @@ def finalize_journal(
         }
         if state_results:
             summary["state_checks"] = [r.to_record() for r in state_results]
+        if jdata.get("workflow_verdict") in VALID_WORKFLOW_VERDICTS:
+            summary["workflow_verdict"] = jdata["workflow_verdict"]
         _assert_not_symlink(jpath)
         jpath.unlink(missing_ok=True)
         return summary
