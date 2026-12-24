@@ -1,0 +1,1258 @@
+{
+  "schema": "phonelab.recipes.v1",
+  "dispositions": {
+    "REUSE": "phone-lab already provides the operation; use it as is.",
+    "EXTEND": "A generic gap; keep the helper until phone-lab covers it.",
+    "PRIVATE": "Proprietary or app-specific logic that stays outside this repository.",
+    "UNRESOLVED": "Not classified; inspect and replay the helper before retiring it."
+  },
+  "operations": [
+    {
+      "id": "vitals",
+      "summary": "Thermal, power, and frame vitals, plus the pre-run cooldown gate.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "vitals",
+          "example": "python3 -m phonelab --device <alias> vitals --wait-cool 40 --max-bat 36 --log vitals.jsonl --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "bench",
+          "example": "python3 -m phonelab --device <alias> bench --wait-cool 40 --max-bat 36 --require-unplugged --log vitals.jsonl --json -- <workload-cmd>",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "recipe",
+          "lease": "auto"
+        }
+      ],
+      "library": [
+        "phonelab.vitals.wait_for_cool",
+        "phonelab.vitals.summarize_vitals"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task."
+      ],
+      "required_artifacts": [
+        {
+          "name": "vitals.jsonl",
+          "description": "Redacted vitals samples from --log.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage error, or the cooldown gate timed out or could not read a sensor. Do not start the workload.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "GPU wedge or new fault detected by bench.",
+            "action": "fail_gate",
+            "source": "registry"
+          },
+          {
+            "exit_code": 4,
+            "meaning": "Lock contention, busy process, or the device is not unplugged.",
+            "action": "wait_or_reconcile",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "thermal_sensor_unreadable",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "journal",
+      "summary": "Durable session journal for covered mutations, with owner-edit protection.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "lock acquire",
+          "example": "python3 -m phonelab lock acquire --device <alias> --session --owner <owner> --ttl 900 --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "manages"
+        },
+        {
+          "command": "lock renew",
+          "example": "python3 -m phonelab lock renew --device <alias> --owner <owner> --ttl 900 --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "manages"
+        },
+        {
+          "command": "lock release",
+          "example": "python3 -m phonelab lock release --device <alias> --owner <owner> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "manages"
+        }
+      ],
+      "library": [
+        "phonelab.journal.open_session_journal",
+        "phonelab.journal.apply_journaled_mutation",
+        "phonelab.journal.finalize_journal"
+      ],
+      "personal_conditions": [
+        "Every device mutation needs explicit owner approval; a lease or journal does not grant it.",
+        "Only journal-covered settings may change; owner edits are never overwritten."
+      ],
+      "required_artifacts": [
+        {
+          "name": "session journal",
+          "description": "0o600 journal kept in the local lock directory; cite its state, never its contents.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 4,
+            "meaning": "Lock contention or quarantine.",
+            "action": "wait_or_reconcile",
+            "source": "registry"
+          },
+          {
+            "exit_code": 20,
+            "meaning": "Structured WAIT_* owner handoff.",
+            "action": "handoff_to_owner",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "wait_restore",
+            "action": "handoff_to_owner"
+          },
+          {
+            "state": "owner_edit_preserved",
+            "action": "stop_and_report"
+          }
+        ]
+      }
+    },
+    {
+      "id": "receipts",
+      "summary": "Versioned session receipts and the seeded ABBA/BAAB evaluator.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [],
+      "library": [
+        "phonelab.receipts.hash_artifact",
+        "phonelab.receipts.build_session_receipt",
+        "phonelab.receipts.write_session_receipt",
+        "phonelab.receipts.plan_abba_schedule",
+        "phonelab.receipts.evaluate_abba_blocks"
+      ],
+      "personal_conditions": [
+        "Host-only: summarize artifacts that were already collected under their own recipe."
+      ],
+      "required_artifacts": [
+        {
+          "name": "receipt.json",
+          "description": "phonelab.session-receipt.v1 receipt that cites artifacts by SHA-256.",
+          "visibility": "private"
+        },
+        {
+          "name": "summary.txt",
+          "description": "Short human summary of the same receipt.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [],
+        "states": [
+          {
+            "state": "insufficient_data",
+            "action": "treat_as_unavailable"
+          },
+          {
+            "state": "gate_failed",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "evidence",
+      "summary": "Non-root runtime evidence with separate claim, verdict, and evidence tier.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "check-maps",
+          "example": "python3 -m phonelab --device <alias> check-maps com.example.app libdriver.so --evidence --claim library_loaded --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.evidence.evaluate_evidence"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task. Never escalate with su."
+      ],
+      "required_artifacts": [
+        {
+          "name": "evidence.json",
+          "description": "Saved --json output with claim, verdict, and evidence_tier; never a raw maps dump.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime failure, or process maps are not readable (unavailable, not a negative result).",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "Fallback library detected.",
+            "action": "fail_gate",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "unavailable",
+            "action": "treat_as_unavailable"
+          },
+          {
+            "state": "fallback",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "driver_stats",
+      "summary": "Opt-in driver statistics rows correlated by process and device lineage.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "telemetry run",
+          "example": "python3 -m phonelab --device <alias> telemetry run --driver-stats --duration 60 --out <run-dir> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.driver_stats.parse_driver_stats_line",
+        "phonelab.driver_stats.DriverStatsCorrelator"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task."
+      ],
+      "required_artifacts": [
+        {
+          "name": "timeline.jsonl",
+          "description": "Telemetry timeline including the driver_stats section.",
+          "visibility": "private"
+        },
+        {
+          "name": "header.json",
+          "description": "Run header and package metadata.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "driver_tag_absent",
+            "action": "treat_as_unavailable"
+          },
+          {
+            "state": "stale_stream",
+            "action": "treat_as_unavailable"
+          },
+          {
+            "state": "rejected_rows",
+            "action": "stop_and_report"
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry",
+      "summary": "Presentation cadence timeline, stall incidents, and stamped frames.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "telemetry run",
+          "example": "python3 -m phonelab --device <alias> telemetry run --duration 60 --no-screenshot --out <run-dir> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "telemetry stamp",
+          "example": "python3 -m phonelab telemetry stamp --timeline <run-dir>/timeline.jsonl --frames-dir <frames> --out <stamped> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.telemetry.run_telemetry"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task.",
+        "Keep --no-screenshot unless the owner authorized screen capture."
+      ],
+      "required_artifacts": [
+        {
+          "name": "timeline.jsonl",
+          "description": "One record per interval.",
+          "visibility": "private"
+        },
+        {
+          "name": "header.json",
+          "description": "Run header and package metadata.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "layer_ambiguous",
+            "action": "treat_as_unavailable"
+          },
+          {
+            "state": "no_present_stall",
+            "action": "stop_and_report"
+          }
+        ]
+      }
+    },
+    {
+      "id": "faults",
+      "summary": "Crash, ANR, kernel, and GPU fault snapshots and window diffs.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "faults check-gpu",
+          "example": "python3 -m phonelab --device <alias> faults check-gpu --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "faults snapshot",
+          "example": "python3 -m phonelab --device <alias> faults snapshot --out before.json --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "faults diff",
+          "example": "python3 -m phonelab faults diff before.json after.json --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "faults wrap",
+          "example": "python3 -m phonelab --device <alias> faults wrap --check-gpu --json -- <workload-cmd>",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "recipe",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.faults.capture_fault_snapshot",
+        "phonelab.faults.diff_fault_snapshots"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task.",
+        "Snapshots hold raw app logs and stay private."
+      ],
+      "required_artifacts": [
+        {
+          "name": "before.json",
+          "description": "Snapshot taken before the window.",
+          "visibility": "private"
+        },
+        {
+          "name": "after.json",
+          "description": "Snapshot taken after the window.",
+          "visibility": "private"
+        },
+        {
+          "name": "faults-diff.json",
+          "description": "Saved --json diff output.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "New fault, GPU wedge, or a coverage gap.",
+            "action": "fail_gate",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "GAP_DETECTED",
+            "action": "fail_gate"
+          },
+          {
+            "state": "degraded",
+            "action": "treat_as_unavailable"
+          }
+        ]
+      }
+    },
+    {
+      "id": "capture",
+      "summary": "Verified still PNGs from an explicitly selected display.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "capture",
+          "example": "python3 -m phonelab --device <alias> capture --display active --assert-nonblack --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.capture.capture_still"
+      ],
+      "personal_conditions": [
+        "Owner-authorized captures only; frames may show personal content and stay on the host."
+      ],
+      "required_artifacts": [
+        {
+          "name": "capture PNG",
+          "description": "Frame kept under the git-ignored runs directory.",
+          "visibility": "private"
+        },
+        {
+          "name": "capture manifest JSON",
+          "description": "Sidecar with display identity and frame SHA-256.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Capture failed, the display is off, or the non-black check failed.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "Refused or assertion failure.",
+            "action": "fail_gate",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "black_frame",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "record",
+      "summary": "Verified MP4 clip from an explicitly selected display.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "record",
+          "example": "python3 -m phonelab --device <alias> record --display active --duration 15 --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.record.record_clip"
+      ],
+      "personal_conditions": [
+        "Owner-authorized captures only; frames may show personal content and stay on the host."
+      ],
+      "required_artifacts": [
+        {
+          "name": "clip MP4",
+          "description": "Clip kept under the git-ignored runs directory.",
+          "visibility": "private"
+        },
+        {
+          "name": "record manifest JSON",
+          "description": "Sidecar with codec, frame count, duration, and SHA-256.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Recording, video probe, or the non-black check failed.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "Refused or assertion failure.",
+            "action": "fail_gate",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "black_frame",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "staging",
+      "summary": "Hash-pinned file staging, install verification, and scoped cleanup.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "stage-driver",
+          "example": "python3 -m phonelab --device <alias> stage-driver <local-file> --dest download --expected-sha256 <hex> --owner <owner> --json",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "recipe",
+          "lease": "auto"
+        },
+        {
+          "command": "rm-staged",
+          "example": "python3 -m phonelab --device <alias> rm-staged <remote-path> --expected-sha256 <hex> --owner <owner> --json",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "recipe",
+          "lease": "auto"
+        },
+        {
+          "command": "verify-apk",
+          "example": "python3 -m phonelab --device <alias> verify-apk com.example.app --expected-sha256 <hex> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.staging.check_elf_alignment",
+        "phonelab.staging.verify_installed_apk"
+      ],
+      "personal_conditions": [
+        "Read-only: only on a device the owner has authorized for this task. Staging and removal are lab-only."
+      ],
+      "required_artifacts": [
+        {
+          "name": "staging.json",
+          "description": "Saved --json output with the verified SHA-256; the staged binary is never committed.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Staging, alignment, or SHA-256 verification failed.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "Refused or assertion failure.",
+            "action": "fail_gate",
+            "source": "registry"
+          },
+          {
+            "exit_code": 4,
+            "meaning": "Lock contention or quarantine.",
+            "action": "wait_or_reconcile",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "sha256_mismatch",
+            "action": "fail_gate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ssim",
+      "summary": "Offline image or frame-directory comparison.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "ssim",
+          "example": "python3 -m phonelab ssim ref.png cand.png --min-ssim 0.95 --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.ssim.compare_paths"
+      ],
+      "personal_conditions": [
+        "Host-only: inputs keep the visibility of the capture they came from."
+      ],
+      "required_artifacts": [
+        {
+          "name": "ssim.json",
+          "description": "Saved --json output with the threshold and score.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage error or unreadable input images.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 4,
+            "meaning": "Score is below --min-ssim. The command catalog does not list this code yet.",
+            "action": "fail_gate",
+            "source": "handler"
+          }
+        ],
+        "states": []
+      }
+    },
+    {
+      "id": "devices",
+      "summary": "Device discovery with role, lock, and quarantine state.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "devices",
+          "example": "python3 -m phonelab devices --pool --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        }
+      ],
+      "library": [
+        "phonelab.devices.assert_lab_role_for_exec"
+      ],
+      "personal_conditions": [
+        "Discovery never implies authorization to drive a listed device."
+      ],
+      "required_artifacts": [
+        {
+          "name": "device alias",
+          "description": "Pool alias or model tag cited in the run record; never a serial.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "ambiguous_selector",
+            "action": "fix_invocation"
+          },
+          {
+            "state": "role_unlisted",
+            "action": "stop_and_report"
+          }
+        ]
+      }
+    },
+    {
+      "id": "lock",
+      "summary": "Single-host exclusive leases, bounded runs, status, and reconcile.",
+      "allowed_roles": [
+        "personal",
+        "lab"
+      ],
+      "commands": [
+        {
+          "command": "lock status",
+          "example": "python3 -m phonelab lock status --device <alias> --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "none"
+        },
+        {
+          "command": "lock reconcile",
+          "example": "python3 -m phonelab lock reconcile --device <alias> --reason \"verified idle after crash\" --json",
+          "roles": [
+            "personal",
+            "lab"
+          ],
+          "role_enforcement": "none",
+          "lease": "manages"
+        },
+        {
+          "command": "lock run",
+          "example": "python3 -m phonelab lock run --device <alias> --wait-timeout 30 --ttl 60 --workload bench -- python3 -m phonelab --device <alias> vitals --json",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "cli",
+          "lease": "manages"
+        },
+        {
+          "command": "exec",
+          "example": "python3 -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 --renew-lease --json -- '<device shell script>'",
+          "roles": [
+            "lab"
+          ],
+          "role_enforcement": "cli",
+          "lease": "requires_held"
+        }
+      ],
+      "library": [
+        "phonelab.lock.acquire_lock",
+        "phonelab.lock.lock_status"
+      ],
+      "personal_conditions": [
+        "Inspect or reconcile leases only; child commands and device shell scripts are lab-only.",
+        "Reconcile only after confirming the device is idle."
+      ],
+      "required_artifacts": [
+        {
+          "name": "lock status JSON",
+          "description": "Saved before and after the run; shows no unresolved journal or quarantine.",
+          "visibility": "private"
+        }
+      ],
+      "failure_policy": {
+        "exit_codes": [
+          {
+            "exit_code": 1,
+            "meaning": "Runtime or device command failure.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 2,
+            "meaning": "Usage, selector conflict, or device resolution error.",
+            "action": "fix_invocation",
+            "source": "registry"
+          },
+          {
+            "exit_code": 3,
+            "meaning": "Role denied or unknown role.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 4,
+            "meaning": "Contention, quarantine, or a lost lease.",
+            "action": "wait_or_reconcile",
+            "source": "registry"
+          },
+          {
+            "exit_code": 20,
+            "meaning": "Structured WAIT_* owner handoff.",
+            "action": "handoff_to_owner",
+            "source": "registry"
+          },
+          {
+            "exit_code": 30,
+            "meaning": "Device command exceeded --timeout and was stopped.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 31,
+            "meaning": "Device command was silent past --stall-timeout.",
+            "action": "stop_and_report",
+            "source": "registry"
+          },
+          {
+            "exit_code": 32,
+            "meaning": "Device stopped answering liveness probes.",
+            "action": "stop_and_report",
+            "source": "registry"
+          }
+        ],
+        "states": [
+          {
+            "state": "quarantined",
+            "action": "wait_or_reconcile"
+          },
+          {
+            "state": "role_denied",
+            "action": "stop_and_report"
+          }
+        ]
+      }
+    }
+  ],
+  "clusters": [
+    {
+      "id": "cooldown_thermal",
+      "title": "Cooldown and thermal guards",
+      "items": [
+        {
+          "operation_class": "Pre-run cooldown gate and thermal parsing",
+          "disposition": "REUSE",
+          "related_operations": [
+            "vitals"
+          ],
+          "note": "wait_for_cool already fails closed on timeout and unreadable sensors.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Mid-run thermal abort and stale-sensor handling",
+          "disposition": "EXTEND",
+          "related_operations": [
+            "vitals"
+          ],
+          "note": "No continuous abort while a workload runs. Keep guard helpers until this exists.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Workload pacing",
+          "disposition": "PRIVATE",
+          "related_operations": [],
+          "note": "Specific to one workload; stays outside this repository.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    },
+    {
+      "id": "snapshot_teardown",
+      "title": "Snapshot and teardown",
+      "items": [
+        {
+          "operation_class": "Journaled settings restore and owner handoffs",
+          "disposition": "REUSE",
+          "related_operations": [
+            "journal",
+            "lock"
+          ],
+          "note": "Covers journaled mutations only.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Allowlisted non-root state checks before and after a run",
+          "disposition": "EXTEND",
+          "related_operations": [
+            "journal"
+          ],
+          "note": "No generic assertion over an allowlist of device state.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "App-local file mutation",
+          "disposition": "PRIVATE",
+          "related_operations": [],
+          "note": "Not covered by journals and never restored by them.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    },
+    {
+      "id": "abba_matching",
+      "title": "ABBA and matching",
+      "items": [
+        {
+          "operation_class": "Seeded schedules, block validation, and provenance",
+          "disposition": "REUSE",
+          "related_operations": [
+            "receipts"
+          ],
+          "note": "Fewer than two valid blocks stays insufficient_data.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Stratification, matched pairs, bootstrap intervals, and sentinel gates",
+          "disposition": "EXTEND",
+          "related_operations": [
+            "receipts"
+          ],
+          "note": "The evaluator reports paired block deltas only.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    },
+    {
+      "id": "kick_frame_parsers",
+      "title": "Kick and frame parsers",
+      "items": [
+        {
+          "operation_class": "Monotonic-clock correlation and fault window diffs",
+          "disposition": "REUSE",
+          "related_operations": [
+            "driver_stats",
+            "faults"
+          ],
+          "note": "Only where replay shows equivalent behavior.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Per-frame denominators, multi-draw attribution, and overlap validity",
+          "disposition": "EXTEND",
+          "related_operations": [
+            "driver_stats",
+            "telemetry"
+          ],
+          "note": "No windowed per-frame normalization.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Proprietary pass or shader decoders",
+          "disposition": "PRIVATE",
+          "related_operations": [],
+          "note": "Vendor-specific decoding stays outside this repository.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    },
+    {
+      "id": "media_readiness",
+      "title": "Media and readiness",
+      "items": [
+        {
+          "operation_class": "Stills, clips, staging, comparison, and discovery",
+          "disposition": "REUSE",
+          "related_operations": [
+            "capture",
+            "record",
+            "staging",
+            "ssim",
+            "devices"
+          ],
+          "note": "Subject to the role matrix above.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Scene scanning and app-specific predicates",
+          "disposition": "PRIVATE",
+          "related_operations": [],
+          "note": "Depends on private app content.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Wait-predicate parity",
+          "disposition": "UNRESOLVED",
+          "related_operations": [],
+          "note": "Inspect and replay the helper bodies before choosing a disposition.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    },
+    {
+      "id": "ssh_wrappers",
+      "title": "SSH wrappers",
+      "items": [
+        {
+          "operation_class": "Pool discovery and single-host locking",
+          "disposition": "REUSE",
+          "related_operations": [
+            "devices",
+            "lock"
+          ],
+          "note": "Run phonelab on the host that owns the device.",
+          "retirement_status": "provisional_pending_replay"
+        },
+        {
+          "operation_class": "Remote leased dispatch",
+          "disposition": "EXTEND",
+          "related_operations": [
+            "lock"
+          ],
+          "note": "Conditional: only if replay shows discovery and local locking are not enough.",
+          "retirement_status": "provisional_pending_replay"
+        }
+      ]
+    }
+  ],
+  "negative_triggers": [
+    {
+      "id": "raw_adb",
+      "instead_of": [
+        "raw `adb` shell, push, pull, or install"
+      ],
+      "use": [
+        "a typed command",
+        "exec"
+      ],
+      "operations": [
+        "lock",
+        "staging"
+      ],
+      "reason": "Skips the lease, role check, and redaction. `exec` is lab-only."
+    },
+    {
+      "id": "raw_thermal",
+      "instead_of": [
+        "`dumpsys thermalservice`",
+        "sleep-until-cool loops"
+      ],
+      "use": [
+        "vitals"
+      ],
+      "operations": [
+        "vitals"
+      ],
+      "reason": "`vitals --wait-cool` fails closed on unreadable sensors."
+    },
+    {
+      "id": "raw_screencap",
+      "instead_of": [
+        "`screencap`"
+      ],
+      "use": [
+        "capture"
+      ],
+      "operations": [
+        "capture"
+      ],
+      "reason": "Misses display mapping, black-frame checks, and hashes."
+    },
+    {
+      "id": "raw_screenrecord",
+      "instead_of": [
+        "`screenrecord`"
+      ],
+      "use": [
+        "record"
+      ],
+      "operations": [
+        "record"
+      ],
+      "reason": "Misses the video probe, manifest, and device cleanup."
+    },
+    {
+      "id": "raw_logs",
+      "instead_of": [
+        "`logcat` scrapes",
+        "`dumpsys SurfaceFlinger`"
+      ],
+      "use": [
+        "faults snapshot",
+        "telemetry run"
+      ],
+      "operations": [
+        "faults",
+        "telemetry",
+        "driver_stats"
+      ],
+      "reason": "Misses coverage gaps and clock correlation."
+    },
+    {
+      "id": "adhoc_wrapper",
+      "instead_of": [
+        "ad-hoc lock, restore, ABBA, or SSH wrappers"
+      ],
+      "use": [
+        "lock run",
+        "lock acquire"
+      ],
+      "operations": [
+        "lock",
+        "journal",
+        "receipts",
+        "devices"
+      ],
+      "reason": "Creates a second lease or restore authority. `lock run` is lab-only."
+    }
+  ]
+}

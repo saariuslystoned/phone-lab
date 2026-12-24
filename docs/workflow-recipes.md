@@ -1,8 +1,9 @@
 # phone-lab Workflow Recipes
 
 Concise recipes using typed `phonelab` commands only. See [`agent-guide.md`](agent-guide.md)
-for the generated command catalog and [`session-journals.md`](session-journals.md) for lease
-and recovery guarantees.
+for the generated command catalog, [`session-journals.md`](session-journals.md) for lease
+and recovery guarantees, and [`recipes/`](recipes/README.md) for the machine-readable operations,
+roles, artifacts, and failure policies.
 
 ## Safety Contract
 
@@ -230,6 +231,7 @@ exits `20` (`WAIT_RESTORE`).
 ```bash
 python3 tools/check_cleanroom.py
 python3 tools/gen_agent_guide.py --check
+python3 tools/check_recipes.py
 python3 tools/lint_raw_adb.py
 ```
 

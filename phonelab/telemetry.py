@@ -25,7 +25,14 @@ from .driver_stats import (
     logcat_line_mono_ns,
     read_session_start_mono_ns,
 )
-from .faults import LOGCAT_FAULT_BUFFERS, FaultsError, is_env_dump_line, load_signature_tables
+from .faults import (
+    LOGCAT_FAULT_BUFFERS,
+    FaultsError,
+    find_process_exit_ns,
+    is_env_dump_line,
+    load_signature_tables,
+)
+from .staging import check_maps
 from .vitals import (
     _INT64_SENTINEL,
     _SHELL_META_RE,
@@ -1901,6 +1908,325 @@ class FaultMarkerScanner:
 
 
 # ---------------------------------------------------------------------------
+# Opt-in boot milestones
+# ---------------------------------------------------------------------------
+
+BOOT_MILESTONES_SCHEMA = "phonelab.boot_milestones.v1"
+BOOT_STAGES = ("process_seen", "loader_seen", "icd_seen", "graphics_seen", "first_frame")
+BOOT_MILESTONES = BOOT_STAGES + ("exit", "timeout")
+BOOT_MILESTONE_SOURCES: dict[str, tuple[str, ...]] = {
+    "process_seen": ("ps",),
+    "loader_seen": ("proc_maps",),
+    "icd_seen": ("proc_maps", "driver_stats"),
+    "graphics_seen": ("driver_stats",),
+    "first_frame": ("surfaceflinger",),
+    "exit": ("ps", "logcat"),
+    "timeout": ("host_deadline",),
+}
+BOOT_SOURCES = tuple(dict.fromkeys(s for srcs in BOOT_MILESTONE_SOURCES.values() for s in srcs))
+BOOT_UNAVAILABLE_REASONS = (
+    "query_failed",
+    "access_denied",
+    "not_configured",
+    "not_enabled",
+    "no_rows_for_process",
+    "no_readable_layer",
+    "no_session_clock",
+)
+BOOT_INDETERMINATE_REASONS = (
+    "not_polled",
+    "source_unavailable",
+    "not_observed",
+    "no_pattern",
+    "fallback_mapped",
+    "contradictory_mapping",
+    "layer_not_attributable",
+)
+DEFAULT_BOOT_TIMEOUT_S = 30.0
+_MAX_BOOT_MAPS_PIDS = 4
+_BOOT_NOTE = "next_unobserved is the first milestone without evidence, not proof of which component hung"
+
+
+def _require_boot_token(kind: str, value: Any, allowed: Sequence[str]) -> str:
+    """Accept only closed-vocabulary tokens, so no device text can reach the summary."""
+    if not isinstance(value, str) or value not in allowed:
+        raise TelemetryError(f"unsupported boot milestone {kind}; expected one of {tuple(allowed)}")
+    return value
+
+
+class BootMilestoneTracker:
+    """Bounded, evidence-only record of how far one app launch was seen to get.
+
+    Pass an instance to `run_telemetry(boot_tracker=...)`, or drive `start` / `confirm` /
+    `mark_source` / `check_timeout` directly. One instance covers one launch.
+
+    - `observed_s` is host monotonic time since `start`, when evidence was first read: an upper
+      bound on when the milestone happened. `device_mono_ns` is the device's own `CLOCK_MONOTONIC`
+      time where the source has one. The two clocks are never compared.
+    - Only positive evidence confirms a milestone, and later ones never imply earlier ones.
+      Everything else stays `indeterminate`, including a readable map without a match (the
+      library may be static, renamed, or in another process).
+    - `loader_pattern` / `icd_pattern` are caller-supplied path regexes for `check-maps` evidence.
+      Android's zygote preloads some graphics libraries into every app, so a pattern that matches
+      those proves only that the library is mapped, not that the app opened it.
+    - The summary holds closed-vocabulary tokens and numbers only: no package name, PID, library
+      path, or log line.
+    """
+
+    def __init__(
+        self,
+        package: str,
+        *,
+        timeout_s: float = DEFAULT_BOOT_TIMEOUT_S,
+        loader_pattern: str | None = None,
+        icd_pattern: str | None = None,
+    ) -> None:
+        pkg = _validate_package(package)
+        if pkg is None:
+            raise TelemetryError("boot milestones need a target package")
+        if not 0 < timeout_s < float("inf"):
+            raise TelemetryError("boot timeout must be finite and > 0")
+        self.package = pkg
+        self.timeout_s = float(timeout_s)
+        self._patterns = {"loader_seen": loader_pattern or None, "icd_seen": icd_pattern or None}
+        self._start_s: float | None = None
+        self._events: dict[str, dict[str, Any]] = {}
+        self._source_status: dict[str, str | None] = {}
+        self._details: dict[str, str] = {}
+        self._main_pid: int | None = None
+        self._pids: set[int] = set()
+        for milestone, pattern in self._patterns.items():
+            if pattern is None:
+                self._details[milestone] = "no_pattern"
+        if not any(self._patterns.values()):
+            self._source_status["proc_maps"] = "not_configured"
+
+    @property
+    def closed(self) -> bool:
+        """True once `exit` or `timeout` is recorded; later evidence is ignored."""
+        return "exit" in self._events or "timeout" in self._events
+
+    def start(self, now_s: float) -> None:
+        if self._start_s is not None:
+            raise TelemetryError("boot milestone tracker already started; use one tracker per launch")
+        self._start_s = float(now_s)
+
+    def confirm(self, milestone: str, *, source: str, now_s: float, device_mono_ns: int | None = None) -> bool:
+        """Record the first positive evidence for `milestone`; returns whether it was recorded."""
+        _require_boot_token("name", milestone, BOOT_MILESTONES)
+        _require_boot_token("source", source, BOOT_MILESTONE_SOURCES[milestone])
+        if device_mono_ns is not None and (isinstance(device_mono_ns, bool) or not isinstance(device_mono_ns, int)):
+            raise TelemetryError("device_mono_ns must be an integer or None")
+        if milestone == "timeout":
+            return self.check_timeout(now_s)
+        if self.check_timeout(now_s) or self.closed or milestone in self._events:
+            return False
+        self._record(milestone, source, now_s, device_mono_ns)
+        return True
+
+    def mark_source(self, source: str, unavailable_reason: str | None = None) -> None:
+        """Set the latest status of one evidence source; no reason means it was readable."""
+        _require_boot_token("source", source, BOOT_SOURCES)
+        if unavailable_reason is not None:
+            _require_boot_token("reason", unavailable_reason, BOOT_UNAVAILABLE_REASONS)
+        if not self.closed:
+            self._source_status[source] = unavailable_reason
+
+    def check_timeout(self, now_s: float) -> bool:
+        """Close the tracker if the deadline passed before `first_frame`; returns whether it did."""
+        if self.closed or "first_frame" in self._events or self._elapsed(now_s) < self.timeout_s:
+            return False
+        self._record("timeout", "host_deadline", now_s, None)
+        return True
+
+    def _elapsed(self, now_s: float) -> float:
+        if self._start_s is None:
+            raise TelemetryError("boot milestone tracker not started")
+        return max(0.0, float(now_s) - self._start_s)
+
+    def _record(self, milestone: str, source: str, now_s: float, device_mono_ns: int | None) -> None:
+        self._events[milestone] = {
+            "milestone": milestone,
+            "observed_s": round(self._elapsed(now_s), 3),
+            "device_mono_ns": device_mono_ns,
+            "source": source,
+            "confidence": "confirmed",
+        }
+
+    def _indeterminate_reason(self, stage: str) -> str:
+        if stage in self._details:
+            return self._details[stage]
+        polled = [self._source_status[s] for s in BOOT_MILESTONE_SOURCES[stage] if s in self._source_status]
+        if not polled:
+            return "not_polled"
+        return "not_observed" if None in polled else "source_unavailable"
+
+    def summary(self) -> dict[str, Any]:
+        """Deterministic summary; `termination_reason` is None while the launch is still open."""
+        confirmed = [s for s in BOOT_STAGES if s in self._events]
+        last = confirmed[-1] if confirmed else None
+        after_last = BOOT_STAGES[BOOT_STAGES.index(last) + 1 :] if last else BOOT_STAGES
+        reason = next((t for t in ("exit", "timeout") if t in self._events), None)
+        if reason is None and "first_frame" in self._events:
+            reason = "completed"
+        return {
+            "schema": BOOT_MILESTONES_SCHEMA,
+            "timeout_s": self.timeout_s,
+            "last_confirmed": last,
+            "next_unobserved": after_last[0] if after_last else None,
+            "termination_reason": reason,
+            "events": [
+                dict(e)
+                for e in sorted(
+                    self._events.values(), key=lambda e: (e["observed_s"], BOOT_MILESTONES.index(e["milestone"]))
+                )
+            ],
+            "unobserved": [
+                {"milestone": s, "confidence": "indeterminate", "reason": self._indeterminate_reason(s)}
+                for s in BOOT_STAGES
+                if s not in self._events
+            ],
+            "unavailable_sources": [
+                {"source": s, "reason": self._source_status[s]} for s in BOOT_SOURCES if self._source_status.get(s)
+            ],
+            "note": _BOOT_NOTE,
+        }
+
+    def observe(
+        self,
+        adb: Any,
+        *,
+        process_info: dict[str, Any],
+        processes: Sequence[dict[str, Any]],
+        frames: Sequence[tuple[float, str, Sequence[int]]],
+        layer_readable: bool,
+        correlator: DriverStatsCorrelator | None,
+        session_start_mono_ns: int | None,
+        cmd_timeout_s: float,
+        time_fn: Callable[[], float],
+    ) -> None:
+        """Take one telemetry tick of evidence. Uses non-root reads only and stores no raw output."""
+        if self.closed:
+            return
+        completed = "first_frame" in self._events
+
+        ps_ok = process_info["status"] == "available"
+        self.mark_source("ps", None if ps_ok else "query_failed")
+        main_pid = min(
+            (p["pid"] for p in processes if self.package in (p["name"], *p["args"].split()[:1])), default=None
+        )
+        if self._main_pid is None:
+            self._main_pid = main_pid
+        gone = ps_ok and self._main_pid is not None and main_pid != self._main_pid
+        if ps_ok and self._main_pid is not None and not gone:
+            # Includes same-UID processes, so re-parented guest processes keep their evidence.
+            self._pids.update(process_info["pids"] or ())
+        ps_now = time_fn()
+
+        exit_ns: int | None = None
+        if self._main_pid is not None and not completed:
+            exit_ns = self._read_exit_ns(adb, session_start_mono_ns, cmd_timeout_s)
+
+        # A frame polled in the same tick as an exit may belong to a relaunch: keep it only if the
+        # device clock puts it before the exit. Frames go first, at their own poll time.
+        frame_limit_ns = exit_ns if exit_ns is not None else (0 if gone else None)
+        if not completed:
+            self._observe_frames(frames, layer_readable, session_start_mono_ns, frame_limit_ns)
+
+        if self._main_pid is not None:
+            self.confirm("process_seen", source="ps", now_s=ps_now)
+            if not gone and exit_ns is None and not completed:
+                self._observe_maps(adb, time_fn)
+            self._observe_driver(correlator, time_fn())
+        elif correlator is None:
+            self.mark_source("driver_stats", "not_enabled")
+
+        if exit_ns is not None:
+            self.confirm("exit", source="logcat", now_s=time_fn(), device_mono_ns=exit_ns)
+        elif gone:
+            self.confirm("exit", source="ps", now_s=time_fn())
+        self.check_timeout(time_fn())
+
+    def _read_exit_ns(self, adb: Any, session_start_mono_ns: int | None, cmd_timeout_s: float) -> int | None:
+        if session_start_mono_ns is None:
+            self.mark_source("logcat", "no_session_clock")
+            return None
+        ok, raw, _ = _run_shell(
+            adb, "logcat", "-b", "main,system", "-v", "monotonic", "-d", "-t", str(_FAULT_SCAN_TAIL_LINES),
+            "-s", "ActivityManager:I", "Zygote:I",
+            timeout=cmd_timeout_s,
+        )
+        self.mark_source("logcat", None if ok else "query_failed")
+        return find_process_exit_ns(raw, self.package, self._main_pid or 0, since_ns=session_start_mono_ns)
+
+    def _observe_frames(
+        self,
+        frames: Sequence[tuple[float, str, Sequence[int]]],
+        layer_readable: bool,
+        session_start_mono_ns: int | None,
+        limit_ns: int | None,
+    ) -> None:
+        if session_start_mono_ns is None:
+            self.mark_source("surfaceflinger", "no_session_clock")
+            return
+        self.mark_source("surfaceflinger", None if layer_readable or frames else "no_readable_layer")
+        owned_re = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(self.package)}(?![A-Za-z0-9_.])")
+        for polled_s, layer, timestamps in frames:
+            if layer.startswith(_IGNORED_LAYER_PREFIXES) or not owned_re.search(layer):
+                self._details["first_frame"] = "layer_not_attributable"
+                continue
+            self._details.pop("first_frame", None)
+            valid = [t for t in timestamps if t >= session_start_mono_ns and (limit_ns is None or t <= limit_ns)]
+            if valid:
+                self.confirm("first_frame", source="surfaceflinger", now_s=polled_s, device_mono_ns=min(valid))
+                return
+
+    def _observe_maps(self, adb: Any, time_fn: Callable[[], float]) -> None:
+        wanted = {m: p for m, p in self._patterns.items() if p is not None and m not in self._events}
+        if not wanted:
+            return
+        others = sorted(self._pids - {self._main_pid})
+        readable = False
+        denied = False
+        details: dict[str, str] = {}
+        for pid in [self._main_pid, *others][:_MAX_BOOT_MAPS_PIDS]:
+            for milestone, pattern in wanted.items():
+                if milestone in self._events:
+                    continue
+                try:
+                    ev = check_maps(adb, self.package, pattern, pid=pid, evidence_mode=True)
+                except Exception:  # a failed probe is missing evidence, never a telemetry failure
+                    break
+                if ev["source"] == "denied":
+                    denied = True
+                    break
+                readable = True
+                # A system driver mapped next to the loader contradicts "expected driver", not "loader mapped".
+                if ev["verified"] or (milestone == "loader_seen" and ev["matched_paths"]):
+                    self.confirm(milestone, source="proc_maps", now_s=time_fn())
+                elif ev["contradictions"]:
+                    details[milestone] = "contradictory_mapping"
+                elif ev["fallback_detected"]:
+                    details.setdefault(milestone, "fallback_mapped")
+        self.mark_source("proc_maps", None if readable else ("access_denied" if denied else "query_failed"))
+        for milestone in wanted:
+            self._details.pop(milestone, None)
+        self._details.update(details)
+
+    def _observe_driver(self, correlator: DriverStatsCorrelator | None, now_s: float) -> None:
+        if correlator is None:
+            self.mark_source("driver_stats", "not_enabled")
+            return
+        first = correlator.first_activity(self._pids)
+        row_ns, submit_ns = first["first_row_mono_ns"], first["first_submit_mono_ns"]
+        self.mark_source("driver_stats", "no_rows_for_process" if row_ns is None else None)
+        if row_ns is not None:
+            self.confirm("icd_seen", source="driver_stats", now_s=now_s, device_mono_ns=row_ns)
+        if submit_ns is not None:
+            self.confirm("graphics_seen", source="driver_stats", now_s=now_s, device_mono_ns=submit_ns)
+
+
+# ---------------------------------------------------------------------------
 # Main Telemetry Session (~1 Hz timeline + refresh-scaled acquisition polling)
 # ---------------------------------------------------------------------------
 
@@ -2021,6 +2347,7 @@ def run_telemetry(
     clock_uncertainty_ms: float | None = None,
     enable_driver_stats: bool = False,
     signatures: Sequence[str | Path | dict[str, Any]] | None = None,
+    boot_tracker: BootMilestoneTracker | None = None,
     time_fn: Callable[[], float] = time.monotonic,
     wall_time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2040,6 +2367,8 @@ def run_telemetry(
         raise TelemetryError("stall_sec must be > 0")
     if stall_followup_sec is not None and stall_followup_sec <= 0:
         raise TelemetryError("stall_followup_sec must be > 0")
+    if boot_tracker is not None and boot_tracker.package != explicit_pkg:
+        raise TelemetryError("boot_tracker needs `package` set to the same target package")
     sig_tables = load_signature_tables(signatures)
 
     dest_dir = Path(out_dir)
@@ -2049,7 +2378,8 @@ def run_telemetry(
     correlator = driver_stats_correlator
     eff_start_mono_ns = session_start_mono_ns
     eff_clock_unc_ms = clock_uncertainty_ms
-    if (enable_driver_stats or correlator is not None or sig_tables) and eff_start_mono_ns is None:
+    needs_clock = enable_driver_stats or correlator is not None or sig_tables or boot_tracker is not None
+    if needs_clock and eff_start_mono_ns is None:
         clock_probe = read_session_start_mono_ns(adb, timeout_s=cmd_timeout_s, time_fn=time_fn)
         eff_start_mono_ns = clock_probe["session_start_mono_ns"]
         if eff_clock_unc_ms is None:
@@ -2102,6 +2432,9 @@ def run_telemetry(
 
     start_mono = time_fn()
     last_emit_mono = start_mono
+    boot_frames: list[tuple[float, str, list[int]]] = []
+    if boot_tracker is not None:
+        boot_tracker.start(start_mono)
 
     # Per-emit-window accumulators
     win_any_readable = False
@@ -2156,6 +2489,8 @@ def run_telemetry(
                     win_new_presents += int(ingest["new_presents"] or 0)
                     win_deltas_ms.extend(ingest["deltas_ms"])
                     win_timestamps_ns.extend(ingest["new_timestamps_ns"])
+                    if boot_tracker is not None and ingest["new_timestamps_ns"]:
+                        boot_frames.append((time_fn(), layer_res["layer"], ingest["new_timestamps_ns"]))
                     if ingest["ring_truncated"]:
                         win_truncated = True
                     if ingest["is_initial_fill"]:
@@ -2211,7 +2546,7 @@ def run_telemetry(
                 process_info, prev_threads = _collect_process_and_threads(
                     adb, eff_package, prev_threads=prev_threads, timeout_s=cmd_timeout_s
                 )
-                process_info.pop("_processes", None)
+                processes = process_info.pop("_processes", None) or []
                 memory_info = _collect_memory(adb, timeout_s=cmd_timeout_s)
                 thermal_info = _collect_thermals(adb, timeout_s=cmd_timeout_s)
 
@@ -2288,6 +2623,20 @@ def run_telemetry(
                         record["clock_uncertainty_ms"] = eff_clock_unc_ms
                 if fault_scanner is not None:
                     record.update(redact_obj(fault_scanner.scan(adb, timeout_s=cmd_timeout_s), adb))
+                if boot_tracker is not None:
+                    boot_tracker.observe(
+                        adb,
+                        process_info=process_info,
+                        processes=processes,
+                        frames=boot_frames,
+                        layer_readable=win_any_readable,
+                        correlator=correlator,
+                        session_start_mono_ns=eff_start_mono_ns,
+                        cmd_timeout_s=cmd_timeout_s,
+                        time_fn=time_fn,
+                    )
+                    boot_frames = []
+                    record["boot_milestones"] = boot_tracker.summary()
                 if package_metadata is not None:
                     record["package_metadata"] = redact_obj(package_metadata, adb)
 
@@ -2362,6 +2711,7 @@ def run_telemetry(
             "incident_errors": incidents.errors,
             "driver_stats_rejected_rows": correlator.rejected_rows if correlator is not None else None,
             "fault_markers": fault_scanner.total if fault_scanner is not None else None,
+            **({"boot_milestones": boot_tracker.summary()} if boot_tracker is not None else {}),
         },
         adb,
     )
