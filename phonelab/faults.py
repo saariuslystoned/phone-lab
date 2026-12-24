@@ -13,6 +13,7 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from .driver_stats import logcat_line_mono_ns
 from .vitals import _add_optional_flag, _parse_probe_output, _safe_shell, parse_devfreq, redact_obj, redact_text
 
 SIGNATURE_TABLE_SCHEMAS = ("phonelab.fault-signatures.v1", "smoky.fault-signatures.v1")
@@ -257,6 +258,23 @@ def is_env_dump_line(line: str) -> bool:
         or _ENV_ONLY_LINE_RE.search(line)
         or len(_ENV_ASSIGN_RE.findall(line)) >= 3
     )
+
+
+def find_process_exit_ns(text: str, package: str, pid: int, *, since_ns: int) -> int | None:
+    """Device time at which `logcat -v monotonic` output reports that `pid` of `package` ended.
+
+    Only completed exits count: ActivityManager "Killing" lines state intent and are ignored.
+    Returns the timestamp alone, never the log line.
+    """
+    exit_re = re.compile(
+        rf"\bActivityManager\s*:\s*Process {re.escape(package)} \(pid {pid}\) has died\b"
+        rf"|\bZygote\s*:\s*Process {pid} exited (?:cleanly|due to signal)\b"
+    )
+    for line in text.splitlines():
+        ns = logcat_line_mono_ns(line)
+        if ns is not None and ns >= since_ns and exit_re.search(line):
+            return ns
+    return None
 
 
 def _logcat_ts(line: str) -> float | None:

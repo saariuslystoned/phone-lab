@@ -643,6 +643,7 @@ class DriverStatsCorrelator:
         self.out_of_order_drops: int = 0
         self.total_sequence_gaps: int = 0
         self.total_accepted: int = 0
+        self._first_activity: dict[int, dict[str, int | None]] = {}
 
     def _count_rejected(self, raw_line: str, reason: str) -> None:
         """Count one rejected driver row once, even though polling re-reads the same log tail."""
@@ -657,6 +658,22 @@ class DriverStatsCorrelator:
             del self._rejected_seen[next(iter(self._rejected_seen))]
         self.rejected_rows += 1
         self.parse_errors[reason] = self.parse_errors.get(reason, 0) + 1
+
+    def _note_first_activity(self, pid: int, mono_ns: int, counters: Mapping[str, int]) -> None:
+        first = self._first_activity.setdefault(pid, {"first_row_mono_ns": mono_ns, "first_submit_mono_ns": None})
+        if first["first_submit_mono_ns"] is None and counters.get("submit_count", 0) > 0:
+            first["first_submit_mono_ns"] = mono_ns
+
+    def first_activity(self, pids: Iterable[int]) -> dict[str, int | None]:
+        """Earliest accepted row, and earliest row with a non-zero `submit_count`, among `pids`.
+
+        `None` means no accepted row showed it; it never means the driver did not load or submit.
+        """
+        rows = [self._first_activity[pid] for pid in set(pids) if pid in self._first_activity]
+        return {
+            key: min((ns for row in rows if (ns := row[key]) is not None), default=None)
+            for key in ("first_row_mono_ns", "first_submit_mono_ns")
+        }
 
     def ingest_line(
         self,
@@ -733,6 +750,7 @@ class DriverStatsCorrelator:
             )
             self._lineages[lineage] = state
             self.total_accepted += 1
+            self._note_first_activity(pid, mono_ns, counters)
             return {
                 "accepted": True,
                 "lineage": lineage_id,
@@ -792,6 +810,7 @@ class DriverStatsCorrelator:
             state.last_elapsed_s = None
             state.last_delta_basis = delta_basis
             self.total_accepted += 1
+            self._note_first_activity(pid, mono_ns, counters)
             return {
                 "accepted": True,
                 "lineage": lineage_id,
@@ -881,6 +900,7 @@ class DriverStatsCorrelator:
         state.last_seen_host_mono_s = host_mono_s
         state.accepted_count += 1
         self.total_accepted += 1
+        self._note_first_activity(pid, mono_ns, counters)
 
         return {
             "accepted": True,
