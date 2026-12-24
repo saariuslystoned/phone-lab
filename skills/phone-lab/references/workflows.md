@@ -179,6 +179,32 @@ python3 -P -m phonelab --device <alias> exec --lock-owner <owner> --timeout 600 
 still exits `32`, with the outcome in `recovery`. The `faults` snapshot has no baseline, so its entries
 can predate the command.
 
+### File transfer (`push`, `pull`)
+
+`push` copies one host file to a lab device. It passes the same gates as `exec`: the exact serial listed as
+`role: "lab"`, then a lease you already hold:
+
+```bash
+python3 -P -m phonelab --device <alias> push ./bench /data/local/tmp/ --lock-owner <owner> --json
+```
+
+- Targets are plain file paths below `/data/local/tmp/` or `/sdcard/Download/`; a trailing `/` keeps the
+  local file name. Any other path, `..`, and symlinks on the device are refused before anything is written.
+- The copy replaces the target only after its SHA-256 matched, so an aborted push leaves the old file or the
+  complete new one. File modes are kept.
+- `--timeout` (default 120 s) limits the whole push; add `--renew-lease` for large files.
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `ok` | `0` | The target holds the verified file; see `bytes` and `sha256`. |
+| `failed` | `1` | The copy failed, or its SHA-256 does not match (`reason` says which). |
+| `role_denied` / `path_denied` | `3` | The device or the target path is not allowed; nothing was written. |
+| `lock_error` | `4` | No matching lease (nothing ran), or the lease was lost and the push was stopped. |
+| `timeout_killed` / `device_hung` | `30` / `32` | The push was stopped; `remote_cleanup` covers the partial copy. |
+
+`pull <remote_path> <local_path>` copies the other way. It only reads from the device, so it works for every
+role and takes a short lease by itself.
+
 ## 8. Structured Owner Handoffs (`exit 20`)
 
 Stop and surface exit `20` handoffs directly to the human owner instead of retrying blindly:

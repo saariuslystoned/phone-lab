@@ -34,7 +34,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .adb import AdbError
 from .devices import assert_lab_device, load_pool_config, resolve_pool_entry
@@ -482,15 +482,15 @@ def _signals_as_interrupt() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def _require_lease(adb: Any, owner: str | None, lock_dir: str | Path | None, no_lock: bool) -> _Lease:
+def _require_lease(adb: Any, owner: str | None, lock_dir: str | Path | None, no_lock: bool, name: str) -> _Lease:
     """Fail closed unless `owner` already holds a live, unquarantined lease on this device."""
     key = device_lock_key(adb)
     acquire = "run `phonelab lock acquire --owner <owner>` first, then pass the same --lock-owner"
     if no_lock:
-        raise LockError("exec always requires a lease; --no-lock is refused", reason="lease_required",
+        raise LockError(f"{name} always requires a lease; --no-lock is refused", reason="lease_required",
                         retryable=False, next_action=acquire)
     if not owner or not owner.strip():
-        raise LockError("exec requires --lock-owner", reason="owner_required", retryable=False, next_action=acquire)
+        raise LockError(f"{name} requires --lock-owner", reason="owner_required", retryable=False, next_action=acquire)
     state = lock_status(key, lock_dir=lock_dir)
     if state["quarantined"]:
         raise LockError(f"device {key} is quarantined ({state['quarantine_reason']})", reason="quarantined",
@@ -513,7 +513,7 @@ def _require_lease(adb: Any, owner: str | None, lock_dir: str | Path | None, no_
 
 
 def _role_denial(serial: str | None) -> str | None:
-    """Return why this exact device may not run `exec`, or None when it is an explicit lab device.
+    """Return why this exact device is refused, or None when it is an explicit lab device.
 
     Uses the exact-serial allowlist that guards fastboot and provisioning. Codename or model matches are
     not enough: a personal phone can share both with a lab phone.
@@ -528,7 +528,7 @@ def _role_denial(serial: str | None) -> str | None:
 def _selector_denial(args: argparse.Namespace) -> str | None:
     """Refuse what the pool config alone can refuse, before adb is even started.
 
-    None is not an authorization: `run_exec` still checks the exact serial after device resolution.
+    None is not an authorization: `run_on_lab_device` still checks the exact serial after device resolution.
     """
     serial = args.serial or os.environ.get("ANDROID_SERIAL")
     if serial:
@@ -546,6 +546,61 @@ def _selector_denial(args: argparse.Namespace) -> str | None:
             if entry is not None and entry.role != "lab":
                 return f"refusing non-lab device {entry.alias!r}: explicit role 'lab' required"
     return None
+
+
+def run_on_lab_device(
+    adb: Any,
+    name: str,
+    body: Callable[[_Lease], dict[str, Any]],
+    *,
+    role_denied: Callable[[str], dict[str, Any]],
+    lock_error: Callable[[LockError], dict[str, Any]],
+    owner: str | None,
+    lock_dir: str | Path | None,
+    no_lock: bool,
+) -> dict[str, Any]:
+    """The one way to a device for `exec` and `push`: its exact lab role, then the caller's own live lease.
+
+    Nothing reaches the device before both hold. Returns the redacted result of `body` or of the refusal.
+    """
+    if denial := _role_denial(adb.serial):
+        return redact_obj(role_denied(denial), adb)
+    try:
+        lease = _require_lease(adb, owner, lock_dir, no_lock, name)
+        # The lease owner may be here to manage its own workload, so busy processes do not block it.
+        with device_guard(
+            adb, owner=lease.owner, lock_dir=lock_dir, command=name, check_busy=False
+        ) as held:
+            if (held or {}).get("generation") != lease.generation:
+                raise LockError(f"the lease changed before {name} started", reason="generation_mismatch", retryable=True)
+            with _signals_as_interrupt():
+                result = body(lease)
+    except LockError as exc:
+        result = lock_error(exc)
+    except OwnerHandoff as exc:
+        result = lock_error(LockError(str(exc), reason="unresolved_journal", retryable=False))
+    return redact_obj(result, adb)
+
+
+@contextlib.contextmanager
+def _watchdogs(
+    adb: Any, lease: _Lease, options: ExecOptions
+) -> Iterator[tuple[_LeaseRenewer, _LivenessProbe, list[str]]]:
+    """Yield the lease renewer (running if asked for), a probe for the caller to start, and lease warnings."""
+    warnings: list[str] = []
+    renewer = _LeaseRenewer(lease)
+    if options.renew_lease:
+        renewer.renew_now()
+        renewer.start()
+    elif lease.expires_at is not None and lease.expires_at - time.time() < options.timeout_s + options.host_grace_s:
+        warnings.append("the lease can expire before --timeout; pass --renew-lease or renew it first")
+
+    probe = _LivenessProbe(adb, options)
+    try:
+        yield renewer, probe, warnings
+    finally:
+        probe.stop()
+        renewer.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -688,27 +743,32 @@ def _result(status: str, *, exit_code: int | None = None, **fields: Any) -> dict
     return build_result_envelope(ok=status == STATUS_OK, exit_code=code, command="exec", **payload)
 
 
-def _role_denied_result(denial: str, *, recover_reboot: bool) -> dict[str, Any]:
-    return _result(
-        STATUS_ROLE_DENIED,
-        error=f"exec refused: {denial}",
-        reason="role_forbidden",
-        retryable=False,
-        next_action="use policy-checked phonelab commands; only the owner may list this exact serial as "
+def role_denied_fields(name: str, denial: str) -> dict[str, Any]:
+    return {
+        "error": f"{name} refused: {denial}",
+        "reason": "role_forbidden",
+        "retryable": False,
+        "next_action": "use policy-checked phonelab commands; only the owner may list this exact serial as "
         "role 'lab' in pool.json",
-        recovery={"requested": True, "outcome": "denied", "reason": denial} if recover_reboot else None,
-    )
+    }
+
+
+def lock_error_fields(exc: LockError) -> dict[str, Any]:
+    return {
+        "error": str(exc),
+        "reason": exc.reason,
+        "retryable": bool(exc.retryable),
+        "next_action": exc.next_action,
+    }
+
+
+def _role_denied_result(denial: str, *, recover_reboot: bool) -> dict[str, Any]:
+    recovery = {"requested": True, "outcome": "denied", "reason": denial} if recover_reboot else None
+    return _result(STATUS_ROLE_DENIED, recovery=recovery, **role_denied_fields("exec", denial))
 
 
 def _lock_error_result(exc: LockError, **fields: Any) -> dict[str, Any]:
-    return _result(
-        STATUS_LOCK_ERROR,
-        error=str(exc),
-        reason=exc.reason,
-        retryable=bool(exc.retryable),
-        next_action=exc.next_action,
-        **fields,
-    )
+    return _result(STATUS_LOCK_ERROR, **lock_error_fields(exc), **fields)
 
 
 def run_exec(
@@ -722,40 +782,21 @@ def run_exec(
 ) -> dict[str, Any]:
     """Run one lab-device command under the caller's lease and return a redacted structured result."""
     options.validate()
-    if denial := _role_denial(adb.serial):
-        return redact_obj(_role_denied_result(denial, recover_reboot=options.recover_reboot), adb)
-    try:
-        lease = _require_lease(adb, owner, lock_dir, no_lock)
-        # The lease owner may need exec to stop its own workload, so busy processes do not block it.
-        with device_guard(
-            adb, owner=lease.owner, lock_dir=lock_dir, command="exec", check_busy=False
-        ) as held:
-            if (held or {}).get("generation") != lease.generation:
-                raise LockError("the lease changed before exec started", reason="generation_mismatch", retryable=True)
-            with _signals_as_interrupt():
-                result = _run_leased(adb, command, lease, options)
-    except LockError as exc:
-        result = _lock_error_result(exc)
-    except OwnerHandoff as exc:
-        result = _lock_error_result(LockError(str(exc), reason="unresolved_journal", retryable=False))
-    return redact_obj(result, adb)
 
+    def _run(lease: _Lease) -> dict[str, Any]:
+        with _watchdogs(adb, lease, options) as (renewer, probe, warnings):
+            return _supervise(adb, command, lease, options, renewer, probe, warnings)
 
-def _run_leased(adb: Any, command: Sequence[str], lease: _Lease, options: ExecOptions) -> dict[str, Any]:
-    warnings: list[str] = []
-    renewer = _LeaseRenewer(lease)
-    if options.renew_lease:
-        renewer.renew_now()
-        renewer.start()
-    elif lease.expires_at is not None and lease.expires_at - time.time() < options.timeout_s + options.host_grace_s:
-        warnings.append("the lease can expire before --timeout; pass --renew-lease or renew it first")
-
-    probe = _LivenessProbe(adb, options)
-    try:
-        return _supervise(adb, command, lease, options, renewer, probe, warnings)
-    finally:
-        probe.stop()
-        renewer.stop()
+    return run_on_lab_device(
+        adb,
+        "exec",
+        _run,
+        role_denied=lambda denial: _role_denied_result(denial, recover_reboot=options.recover_reboot),
+        lock_error=_lock_error_result,
+        owner=owner,
+        lock_dir=lock_dir,
+        no_lock=no_lock,
+    )
 
 
 def _wait(
