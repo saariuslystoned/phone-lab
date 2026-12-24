@@ -1,6 +1,6 @@
 ---
 name: phone-lab
-description: "Drive, select, lease, capture, verify, benchmark, and recover Android lab devices through the phone-lab CLI. Use for connected-device operations, multi-display capture, UI driving, trail record/replay, session journals, lock reconcile, exit-20 WAIT_* owner handoffs, non-root evidence, session receipts, ABBA/BAAB paired benchmarks, explicit phone-lab CLI questions, or before using adb against a lab device. Do not use when no lab device is involved: Compose or layout editing, ordinary Android source changes, builds, or JVM-only tests."
+description: "Drive, select, lease, capture, verify, benchmark, and recover Android lab devices through the phone-lab CLI. Use for connected-device operations, multi-display capture, UI driving, trail record/replay, session journals, lock reconcile, exit-20 WAIT_* owner handoffs, non-root evidence, session receipts, ABBA/BAAB paired benchmarks, explicit phone-lab CLI questions, or before using raw adb, dumpsys thermalservice, screencap, screenrecord, or an ad-hoc wrapper against a lab device. Do not use when no lab device is involved: Compose or layout editing, ordinary Android source changes, builds, or JVM-only tests."
 ---
 
 # phone-lab
@@ -26,6 +26,16 @@ description: "Drive, select, lease, capture, verify, benchmark, and recover Andr
 - `PL-SAFE-06`: **Evidence & benchmarks:** Keep `claim`, `verdict`, and `evidence_tier` distinct. Never upgrade `unavailable`/inconclusive non-root evidence to `verified`. Comparative claims require session receipts and seeded ABBA/BAAB blocks (`< 2` valid blocks = `insufficient_data`, no winner).
 - `PL-SAFE-07`: **Clean-room boundary:** Never emit/commit real serials, IMEIs, MACs, LAN `IP:port`, alias maps, `/proc/<pid>/maps` dumps, user home paths, vendor blobs, proprietary captures, or private repo refs.
 <!-- END:GENERATED_SAFETY_CONTRACT -->
+
+## Do Not Bypass
+
+- Not raw `adb` shell, push, pull, or install: use a typed command or `exec`. Skips the lease, role check, and redaction. `exec` is lab-only.
+- Not `dumpsys thermalservice`, sleep-until-cool loops: use `vitals`. `vitals --wait-cool` fails closed on unreadable sensors.
+- Not `screencap`: use `capture`. Misses display mapping, black-frame checks, and hashes.
+- Not `screenrecord`: use `record`. Misses the video probe, manifest, and device cleanup.
+- Not `logcat` scrapes, `dumpsys SurfaceFlinger`: use `faults snapshot` or `telemetry run`. Misses coverage gaps and clock correlation.
+- Not ad-hoc lock, restore, ABBA, or SSH wrappers: use `lock run` or `lock acquire`. Creates a second lease or restore authority. `lock run` is lab-only.
+- If no typed command fits, stop and report the gap. Never write a replacement wrapper.
 
 ## Task Routing
 

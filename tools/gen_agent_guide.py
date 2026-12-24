@@ -30,6 +30,7 @@ from phonelab.evidence import (  # noqa: E402
 )
 from phonelab.handoff import OWNER_HANDOFF_EXIT_CODE, VALID_HANDOFF_CODES  # noqa: E402
 from phonelab.registry import build_describe_payload, verify_typed_spec_parity  # noqa: E402
+from tools.check_recipes import load_recipes  # noqa: E402
 
 DEFAULT_OUTPUT = REPO_ROOT / "docs" / "agent-guide.md"
 
@@ -39,7 +40,8 @@ SKILL_DESCRIPTION = (
     "through the phone-lab CLI. Use for connected-device operations, multi-display capture, "
     "UI driving, trail record/replay, session journals, lock reconcile, exit-20 WAIT_* owner "
     "handoffs, non-root evidence, session receipts, ABBA/BAAB paired benchmarks, explicit "
-    "phone-lab CLI questions, or before using adb against a lab device. Do not use when no "
+    "phone-lab CLI questions, or before using raw adb, "
+    "dumpsys thermalservice, screencap, screenrecord, or an ad-hoc wrapper against a lab device. Do not use when no "
     "lab device is involved: Compose or layout editing, ordinary Android source changes, "
     "builds, or JVM-only tests."
 )
@@ -339,7 +341,63 @@ def render_agent_guide(payload: dict[str, Any]) -> str:
     return _normalize_lf("\n".join(lines))
 
 
-def render_skill_md(safety_block: str) -> str:
+def _code_list(names: Sequence[str]) -> str:
+    return ", ".join(f"`{name}`" for name in names) or "—"
+
+
+def render_negative_triggers(recipes: Mapping[str, Any]) -> list[str]:
+    """Render the `Do Not Bypass` bullets for SKILL.md from `docs/recipes/recipes.json`."""
+    lines = []
+    for trig in recipes["negative_triggers"]:
+        use = " or ".join(u if u.startswith("a ") else f"`{u}`" for u in trig["use"])
+        lines.append(f"- Not {', '.join(trig['instead_of'])}: use {use}. {trig['reason']}")
+    return lines
+
+
+def render_recipe_tables(recipes: Mapping[str, Any]) -> list[str]:
+    """Render the operation matrix and disposition tables for `references/workflows.md`."""
+    lines = [
+        "## 10. Covered Operations and Roles",
+        "",
+        "From `docs/recipes/recipes.json`, which also holds examples and per-exit-code failure policies.",
+        "`lab` commands are never for `personal` devices. For those marked †, the CLI does not check the",
+        "role itself, so you must.",
+        "",
+        "| Operation | `personal` and `lab` | `lab` only | Required artifacts |",
+        "| --- | --- | --- | --- |",
+    ]
+    for op in recipes["operations"]:
+        shared = [f"`{c['command']}`" for c in op["commands"] if "personal" in c["roles"]]
+        lab = [
+            f"`{c['command']}`" + ("†" if c["role_enforcement"] == "recipe" else "")
+            for c in op["commands"]
+            if "personal" not in c["roles"]
+        ]
+        if not op["commands"]:
+            shared = ["Python library only"]
+        artifacts = ", ".join(a["name"] for a in op["required_artifacts"])
+        lines.append(f"| `{op['id']}` | {', '.join(shared) or '—'} | {', '.join(lab) or '—'} | {artifacts} |")
+    lines += [
+        "",
+        "## 11. Existing Helper Scripts",
+        "",
+        "Every disposition is provisional: do not retire a helper until a replay shows the same behavior.",
+        "",
+        *(f"- `{name}`: {meaning}" for name, meaning in recipes["dispositions"].items()),
+        "",
+        "| Cluster | Helper operation | Disposition | Related operations |",
+        "| --- | --- | --- | --- |",
+    ]
+    for cluster in recipes["clusters"]:
+        for item in cluster["items"]:
+            lines.append(
+                f"| {cluster['title']} | {item['operation_class']} | `{item['disposition']}` | "
+                f"{_code_list(item['related_operations'])} |"
+            )
+    return lines
+
+
+def render_skill_md(safety_block: str, recipes: Mapping[str, Any]) -> str:
     """Render `skills/phone-lab/SKILL.md` with strict 2-field quoted YAML frontmatter."""
     quoted_desc = json.dumps(SKILL_DESCRIPTION, ensure_ascii=True)
     lines = [
@@ -365,6 +423,11 @@ def render_skill_md(safety_block: str) -> str:
         f"<!-- BEGIN:{MARKER_GENERATED_SAFETY} -->",
         safety_block.strip("\n"),
         f"<!-- END:{MARKER_GENERATED_SAFETY} -->",
+        "",
+        "## Do Not Bypass",
+        "",
+        *render_negative_triggers(recipes),
+        "- If no typed command fits, stop and report the gap. Never write a replacement wrapper.",
         "",
         "## Task Routing",
         "",
@@ -489,8 +552,8 @@ def render_commands_reference(payload: dict[str, Any]) -> str:
     return _normalize_lf("\n".join(lines))
 
 
-def render_workflows_reference(workflow_doc_text: str) -> str:
-    """Render standalone `skills/phone-lab/references/workflows.md` from `docs/workflow-recipes.md`."""
+def render_workflows_reference(workflow_doc_text: str, recipes: Mapping[str, Any]) -> str:
+    """Render `skills/phone-lab/references/workflows.md` from `docs/workflow-recipes.md` and the recipes."""
     excerpt = extract_marked_block(
         workflow_doc_text, MARKER_WORKFLOWS, source="docs/workflow-recipes.md"
     )
@@ -498,12 +561,14 @@ def render_workflows_reference(workflow_doc_text: str) -> str:
     lines = [
         "# phone-lab Workflows",
         "",
-        "<!-- Generated by tools/gen_agent_guide.py from docs/workflow-recipes.md. Do not edit by hand. -->",
+        "<!-- Generated by tools/gen_agent_guide.py from docs/workflow-recipes.md and docs/recipes/recipes.json. Do not edit by hand. -->",
         "",
         "All examples assume a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).",
         "See [commands.md](commands.md) for the full catalog and [sessions-handoffs.md](sessions-handoffs.md) for recovery details.",
         "",
         rewritten,
+        "",
+        *render_recipe_tables(recipes),
     ]
     return _normalize_lf("\n".join(lines))
 
@@ -598,6 +663,10 @@ def render_all_targets(repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], lis
     if errors:
         return {}, errors
 
+    recipes, recipe_errors = load_recipes(repo_root)
+    if recipe_errors:
+        return {}, recipe_errors
+
     try:
         wf_text = wf_path.read_text(encoding="utf-8")
         sj_text = sj_path.read_text(encoding="utf-8")
@@ -615,7 +684,7 @@ def render_all_targets(repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], lis
                 agents_text, MARKER_GENERATED_SAFETY, safety_block, target="AGENTS.md"
             )
         )
-        workflows_ref = render_workflows_reference(wf_text)
+        workflows_ref = render_workflows_reference(wf_text, recipes)
         sessions_ref = render_sessions_reference(sj_text)
         evidence_ref = render_evidence_reference(br_text)
     except ValueError as exc:
@@ -633,7 +702,7 @@ def render_all_targets(repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], lis
     outputs = {
         "docs/agent-guide.md": render_agent_guide(payload),
         "AGENTS.md": agents_updated,
-        "skills/phone-lab/SKILL.md": render_skill_md(safety_block),
+        "skills/phone-lab/SKILL.md": render_skill_md(safety_block, recipes),
         "skills/phone-lab/references/commands.md": render_commands_reference(payload),
         "skills/phone-lab/references/workflows.md": workflows_ref,
         "skills/phone-lab/references/sessions-handoffs.md": sessions_ref,
