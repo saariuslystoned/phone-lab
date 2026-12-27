@@ -79,6 +79,7 @@ screenshot-fixture mode (no Gateway, no personal data); packet
 | Feature | Modules / docs | Automated tests | Proof | Status |
 |---|---|---|---|---|
 | Canonical progressive-disclosure skill ([`skills/phone-lab/SKILL.md`](../skills/phone-lab/SKILL.md)), four generated references (`commands.md`, `workflows.md`, `sessions-handoffs.md`, `evidence-benchmarks.md`), byte-identical safety contract in `SKILL.md` and `AGENTS.md`, and standalone install guide ([`docs/skill-install.md`](skill-install.md)) | `tools/gen_agent_guide.py`, `tools/check_skill.py`, [`workflow-recipes.md`](workflow-recipes.md), [`session-journals.md`](session-journals.md), [`benchmark-recipe.md`](benchmark-recipe.md) | `tests/test_check_skill.py`, `tests/test_d7_tools.py` | — (2-harness behavioral routing run pending pre-merge) | implemented |
+| Machine-readable operation recipes (roles, artifacts, failure policies, helper dispositions, bypass triggers) and the proof manifest schema with enforced expiry | [`recipes/`](recipes/README.md), `tools/check_recipes.py`, `tools/gen_agent_guide.py` | `tests/test_recipes.py` | — (dispositions provisional pending helper replay) | implemented |
 
 ## Retired skills
 

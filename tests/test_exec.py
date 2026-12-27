@@ -103,6 +103,7 @@ if os.fork():
         relay.join()
     sys.exit(int(os.read(code[0], 8) or 255))
 os.setsid()
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
 os.close(client[1])
 null = os.open(os.devnull, os.O_RDWR)
 for host_fd in (0, 1, 2):

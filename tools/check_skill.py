@@ -59,6 +59,7 @@ GENERATOR_INPUT_FILES: tuple[str, ...] = (
     "docs/session-journals.md",
     "docs/benchmark-recipe.md",
     "docs/skill-install.md",
+    "docs/recipes/recipes.json",
     "AGENTS.md",
 )
 DOC_LINK_CHECK_FILES: tuple[str, ...] = (

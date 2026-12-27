@@ -2,18 +2,39 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import inspect
 import json
 import math
 import os
 import re
+import secrets
 import shlex
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
+
+from .adb import AdbError
+from .handoff import OWNER_HANDOFF_EXIT_CODE, OwnerHandoff
+from .journal import (
+    MAX_STATE_CHECKS,
+    WORKFLOW_COMPLETED,
+    WORKFLOW_COOLDOWN_TIMEOUT,
+    WORKFLOW_LEASE_LOST,
+    WORKFLOW_STAGE_FAILED,
+    WORKFLOW_STAGE_TIMEOUT,
+    WORKFLOW_THERMAL_ABORT,
+    StateCheck,
+    record_state_checks,
+    record_workflow_verdict,
+    require_state_preconditions,
+    resolve_device_role,
+)
 
 DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", "dolphin", "winlator", "egggame")
 
@@ -1221,6 +1242,716 @@ def check_live_busy_processes(adb: Any, patterns: Sequence[str] = DEFAULT_BUSY_P
         if proc in targets and proc not in found:
             found.append(proc)
     return found
+
+
+# ---------------------------------------------------------------------------
+# Thermal-guarded closed-stage workflow
+# ---------------------------------------------------------------------------
+
+THERMAL_WORKFLOW_SCHEMA = "phonelab.thermal-workflow.v1"
+THERMAL_WORKFLOW_RESULT_SCHEMA = "phonelab.thermal-workflow-result.v1"
+MAX_WORKFLOW_STAGES = 32
+
+# Sensor name -> thermal zone role. The hottest current HAL reading of that role is the sample.
+_WORKFLOW_SENSORS: dict[str, str] = {"max_soc_c": "soc", "battery_c": "battery", "skin_c": "skin"}
+
+_WORKFLOW_LEASE_TTL_S = 60.0
+_WORKFLOW_POLL_S = 0.02
+# How long an interrupted stage may take to stop before the device counts as still busy.
+_STAGE_STOP_LIMIT_S = 6.0
+_REMOTE_CLEANUP_LIMIT_S = 3.0
+_MAX_SAMPLING_GAPS = 32
+# Longer than any stage may run, so telemetry never takes an incident bundle (logcat, screenshot).
+_NEVER_STALLS_S = 86400.0
+_CPU_LOAD_ARGV = ("sha256sum", "/dev/zero")
+
+_WORKFLOW_EXIT_CODES: dict[str, int] = {
+    WORKFLOW_COMPLETED: 0,
+    WORKFLOW_THERMAL_ABORT: 4,
+    WORKFLOW_COOLDOWN_TIMEOUT: 4,
+    WORKFLOW_LEASE_LOST: 4,
+    WORKFLOW_STAGE_FAILED: 1,
+    WORKFLOW_STAGE_TIMEOUT: 1,
+}
+
+
+class _StageError(Exception):
+    """A stage ran but did not succeed. The message is safe to report."""
+
+
+class _StageUnsettledError(_StageError):
+    """A stage may have left work running on the device."""
+
+
+class _InterruptibleAdb:
+    """Shell-only device view for stages and sampling; setting `cancel` kills the running command.
+
+    It has no `exec_out` or `screencap`, so nothing that uses it can capture screen content.
+    """
+
+    def __init__(self, adb: Any, cancel: threading.Event) -> None:
+        self._adb = adb
+        self._cancel = cancel
+
+    def redact(self, text: str) -> str:
+        return self._adb.redact(text)
+
+    def shell(self, *args: str, timeout: float = 15) -> str:
+        from .exec_cmd import _bounded_run
+
+        if self._cancel.is_set():
+            raise AdbError("device command was interrupted")
+        code, out = _bounded_run([*self._adb._prefix(), "shell", *args], timeout, cancel=self._cancel)
+        if code is None:
+            raise AdbError("device command was interrupted or timed out")
+        if code:
+            raise AdbError(f"device command failed (exit {code})")
+        return out
+
+
+@dataclass(frozen=True)
+class _StageContext:
+    adb: _InterruptibleAdb
+    host_adb: Any
+    cancel: threading.Event
+    duration_s: float
+    out_dir: Path | None
+
+
+def _stage_vitals_sample(ctx: _StageContext) -> dict[str, Any]:
+    thermals = collect_vitals(ctx.adb)["thermals"]
+    output = {name: thermals[name] for name in _WORKFLOW_SENSORS}
+    if all(value is None for value in output.values()):
+        raise _StageError("no temperature could be read")
+    return output
+
+
+def _stage_check_gpu(ctx: _StageContext) -> dict[str, Any]:
+    from .faults import check_stuck_gpu
+
+    report = check_stuck_gpu(ctx.adb, sleep_fn=ctx.cancel.wait)
+    if report["wedged"]:
+        raise _StageError("GPU looks wedged: " + "; ".join(report["reasons"]))
+    if report["degraded"]:
+        raise _StageError("GPU health could not be read")
+    return {"wedged": False}
+
+
+def _stage_telemetry(ctx: _StageContext) -> dict[str, Any]:
+    from .telemetry import run_telemetry
+
+    assert ctx.out_dir is not None  # checked before the lease
+    summary = run_telemetry(
+        ctx.adb,
+        out_dir=ctx.out_dir,
+        duration_s=ctx.duration_s,
+        stall_sec=_NEVER_STALLS_S,
+        stall_followup_sec=None,
+        no_screenshot=True,
+        cancel_event=ctx.cancel,
+    )
+    return {"records_emitted": summary["records_emitted"]}
+
+
+def _stage_cpu_load(ctx: _StageContext) -> dict[str, Any]:
+    """Run one fixed single-core load, bounded on the device, and prove that it is gone afterwards."""
+    from .exec_cmd import (
+        _DEVICE_TIMEOUT_CODES,
+        ExecOptions,
+        _cleanup_remote,
+        _HostProcess,
+        _split_handshake,
+        build_remote_command,
+    )
+
+    options = ExecOptions(timeout_s=ctx.duration_s, kill_after_s=1.0, cleanup_timeout_s=_REMOTE_CLEANUP_LIMIT_S)
+    marker = f"phonelab-exec-{secrets.token_hex(8)}"
+    command = build_remote_command(_CPU_LOAD_ARGV, options, marker)
+    host = _HostProcess([*ctx.host_adb._prefix(), "shell", command])
+    while host.proc.poll() is None and not ctx.cancel.wait(_WORKFLOW_POLL_S):
+        pass
+    interrupted = host.proc.poll() is None
+    if interrupted:
+        host.kill(0.05)
+    else:
+        host.drain()
+    _rest, pids, _mode = _split_handshake(host.stderr.read()[0] + b"\n" + host.stdout.read()[0], marker)
+    cleanup = _cleanup_remote(ctx.host_adb, pids, options)
+    if cleanup != "cleaned":
+        raise _StageUnsettledError(f"the load may still be running on the device (cleanup={cleanup})")
+    if interrupted:
+        raise _StageError("the load was interrupted")
+    if host.proc.returncode not in _DEVICE_TIMEOUT_CODES:
+        raise _StageError(f"the load ended early (exit {host.proc.returncode})")
+    return {"load_s": round(host.elapsed(), 3)}
+
+
+@dataclass(frozen=True)
+class WorkflowOperation:
+    """One registered stage operation. Callers choose an ID; they never supply a command."""
+
+    run: Callable[[_StageContext], dict[str, Any]]
+    roles: frozenset[str]
+    max_deadline_s: float
+    timed: bool = False  # runs for the caller's `duration_s`
+    writes_output: bool = False  # needs `out_dir`
+
+
+_ANY_ROLE = frozenset({"lab", "personal"})
+_LAB_ONLY = frozenset({"lab"})
+
+WORKFLOW_OPERATIONS: Mapping[str, WorkflowOperation] = MappingProxyType(
+    {
+        "vitals.sample": WorkflowOperation(_stage_vitals_sample, _ANY_ROLE, 120.0),
+        "faults.check-gpu": WorkflowOperation(_stage_check_gpu, _ANY_ROLE, 120.0),
+        "telemetry.run": WorkflowOperation(_stage_telemetry, _ANY_ROLE, 7200.0, timed=True, writes_output=True),
+        # Uses the `exec` machinery, so it needs the same exact-serial lab authorization.
+        "exec.cpu-load": WorkflowOperation(_stage_cpu_load, _LAB_ONLY, 1800.0, timed=True),
+    }
+)
+
+
+def _spec_number(value: Any, name: str, *, allow_zero: bool = False, integer: bool = False) -> None:
+    kinds = int if integer else (int, float)
+    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite {'integer' if integer else 'number'}")
+    if value < 0 or (value == 0 and not allow_zero):
+        raise ValueError(f"{name} must be {'zero or ' if allow_zero else ''}positive")
+
+
+def _spec_fields(raw: Any, what: str, required: set[str], optional: frozenset[str] = frozenset()) -> None:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{what} must be an object")
+    if required - set(raw):
+        raise ValueError(f"{what} is missing {sorted(required - set(raw))}")
+    if set(raw) - required - optional:
+        raise ValueError(
+            f"{what} has unsupported fields; stages are a flat list with no commands, conditions, or loops"
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowStage:
+    """A registered operation ID and its limits. Error messages never repeat the rejected input."""
+
+    op: str
+    deadline_s: float
+    duration_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.op, str) or self.op not in WORKFLOW_OPERATIONS:
+            raise ValueError(f"unknown stage operation; expected one of {sorted(WORKFLOW_OPERATIONS)}")
+        operation = WORKFLOW_OPERATIONS[self.op]
+        _spec_number(self.deadline_s, "stage deadline_s")
+        if self.deadline_s > operation.max_deadline_s:
+            raise ValueError(f"{self.op} deadline_s must be at most {operation.max_deadline_s:g}")
+        if not operation.timed:
+            if self.duration_s is not None:
+                raise ValueError(f"{self.op} does not take duration_s")
+            return
+        _spec_number(self.duration_s, f"{self.op} duration_s")
+        if self.duration_s >= self.deadline_s:  # type: ignore[operator]
+            raise ValueError(f"{self.op} duration_s must be below deadline_s")
+
+    @classmethod
+    def from_spec(cls, raw: Mapping[str, Any]) -> WorkflowStage:
+        _spec_fields(raw, "stage", {"op", "deadline_s"}, frozenset({"duration_s"}))
+        return cls(raw["op"], raw["deadline_s"], raw.get("duration_s"))
+
+
+@dataclass(frozen=True)
+class ThermalWorkflowSpec:
+    """Caller-supplied limits and a flat stage list. Nothing has a default: every limit is explicit.
+
+    Stages start only while `temp < start_below_c` and are aborted once `temp >= abort_at_or_above_c`.
+    """
+
+    sensor: str
+    start_below_c: float
+    abort_at_or_above_c: float
+    sample_interval_ms: int
+    max_sample_age_ms: int
+    cooldown_timeout_s: float
+    pre_checks: tuple[StateCheck, ...]
+    post_checks: tuple[StateCheck, ...]
+    stages: tuple[WorkflowStage, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sensor, str) or self.sensor not in _WORKFLOW_SENSORS:
+            raise ValueError(f"sensor must be one of {sorted(_WORKFLOW_SENSORS)}")
+        _spec_number(self.start_below_c, "start_below_c")
+        _spec_number(self.abort_at_or_above_c, "abort_at_or_above_c")
+        if self.start_below_c >= self.abort_at_or_above_c:
+            raise ValueError("start_below_c must be below abort_at_or_above_c")
+        _spec_number(self.sample_interval_ms, "sample_interval_ms", integer=True)
+        _spec_number(self.max_sample_age_ms, "max_sample_age_ms", integer=True)
+        if self.max_sample_age_ms <= self.sample_interval_ms:
+            raise ValueError("max_sample_age_ms must be above sample_interval_ms, or every sample goes stale")
+        _spec_number(self.cooldown_timeout_s, "cooldown_timeout_s", allow_zero=True)
+        for name, kind, limit in (
+            ("pre_checks", StateCheck, MAX_STATE_CHECKS),
+            ("post_checks", StateCheck, MAX_STATE_CHECKS),
+            ("stages", WorkflowStage, MAX_WORKFLOW_STAGES),
+        ):
+            items = getattr(self, name)
+            if not isinstance(items, tuple) or not all(isinstance(item, kind) for item in items):
+                raise ValueError(f"{name} must be a tuple of {kind.__name__}")
+            if len(items) > limit:
+                raise ValueError(f"at most {limit} {name} are allowed")
+        if not self.stages:
+            raise ValueError("stages must not be empty")
+        for name in ("pre_checks", "post_checks"):
+            targets = [(check.category, check.target) for check in getattr(self, name)]
+            if len(set(targets)) != len(targets):
+                raise ValueError(f"{name} must not repeat a check")
+
+    @classmethod
+    def from_spec(cls, raw: Mapping[str, Any]) -> ThermalWorkflowSpec:
+        """Parse one `phonelab.thermal-workflow.v1` object. Every field is required."""
+        names = set(cls.__dataclass_fields__)
+        _spec_fields(raw, "workflow spec", names | {"schema"})
+        if raw["schema"] != THERMAL_WORKFLOW_SCHEMA:
+            raise ValueError(f"workflow schema must be {THERMAL_WORKFLOW_SCHEMA}")
+        for name in ("pre_checks", "post_checks", "stages"):
+            if not isinstance(raw[name], (list, tuple)):
+                raise ValueError(f"{name} must be a list")
+        values = {name: raw[name] for name in names}
+        for name in ("pre_checks", "post_checks"):
+            values[name] = tuple(StateCheck.from_spec(c, check_id=f"sc-{i}") for i, c in enumerate(raw[name], 1))
+        values["stages"] = tuple(WorkflowStage.from_spec(stage) for stage in raw["stages"])
+        return cls(**values)
+
+    def limits(self) -> dict[str, Any]:
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name not in ("pre_checks", "post_checks", "stages")
+        }
+
+
+@dataclass(frozen=True)
+class ThermalBreach:
+    """Why the guard tripped, and the monotonic time from which abort latency is counted."""
+
+    reason: str  # "threshold", "stale_sample", or "missing_sample"
+    since: float
+    temp_c: float | None
+    sample_age_ms: float
+
+
+class ThermalGuard:
+    """Start gate and latched mid-run abort over a stream of samples.
+
+    A sample's age counts from when its read began, so a slow read never looks fresher than it is.
+    """
+
+    def __init__(self, spec: ThermalWorkflowSpec, *, time_fn: Callable[[], float] = time.monotonic) -> None:
+        self._spec = spec
+        self._now = time_fn
+        self._lock = threading.Lock()
+        self._origin = self._last_at = time_fn()
+        self._armed = False
+        self._breach: ThermalBreach | None = None
+        self.last_temp_c: float | None = None
+        self.start_temp_c: float | None = None
+        self.max_temp_c: float | None = None
+        self._samples = 0
+        self._max_gap_s = 0.0
+        self._gap_count = 0
+        self._gaps: list[dict[str, float]] = []
+
+    def record(self, temp_c: float | None, *, started_at: float) -> None:
+        """Add one read. `None` means the sensor gave no value, which trips the guard."""
+        with self._lock:
+            if self._breach is not None:
+                return
+            if temp_c is None:
+                self._trip("missing_sample", started_at)
+                return
+            self._check_age()  # A late sample does not erase the gap before it.
+            if self._breach is not None:
+                return
+            self._note_gap(started_at)
+            self._samples += 1
+            self._last_at = started_at
+            self.last_temp_c = temp_c
+            self.max_temp_c = temp_c if self.max_temp_c is None else max(self.max_temp_c, temp_c)
+            if self._armed and temp_c >= self._spec.abort_at_or_above_c:
+                self._trip("threshold", started_at)
+
+    def breach(self) -> ThermalBreach | None:
+        with self._lock:
+            self._check_age()
+            return self._breach
+
+    def try_start(self) -> bool:
+        """Arm the mid-run abort when the latest fresh sample is strictly below the start limit."""
+        with self._lock:
+            self._check_age()
+            if self._breach is not None or self.last_temp_c is None:
+                return False
+            if self.last_temp_c < self._spec.start_below_c:
+                self._armed = True
+                self.start_temp_c = self.last_temp_c
+            return self._armed
+
+    def _check_age(self) -> None:
+        limit_s = self._spec.max_sample_age_ms / 1000.0
+        if self._breach is None and self._now() - self._last_at > limit_s:
+            self._trip("stale_sample", self._last_at + limit_s)
+
+    def _trip(self, reason: str, since: float) -> None:
+        now = self._now()
+        if reason != "threshold":
+            self._note_gap(now, always=True)
+        self._breach = ThermalBreach(reason, since, self.last_temp_c, round((now - self._last_at) * 1000.0, 3))
+
+    def _note_gap(self, until: float, *, always: bool = False) -> None:
+        """Record a stretch in which at least one scheduled sample was missed."""
+        gap_s = until - self._last_at
+        self._max_gap_s = max(self._max_gap_s, gap_s)
+        if not always and gap_s < 2 * self._spec.sample_interval_ms / 1000.0:
+            return
+        self._gap_count += 1
+        if len(self._gaps) == _MAX_SAMPLING_GAPS:
+            self._gaps.pop(0)
+        self._gaps.append(
+            {
+                "start_ms": round((self._last_at - self._origin) * 1000.0, 3),
+                "duration_ms": round(gap_s * 1000.0, 3),
+            }
+        )
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "start_temp_c": self.start_temp_c,
+                "last_temp_c": self.last_temp_c,
+                "max_temp_c": self.max_temp_c,
+                "sample_count": self._samples,
+                "max_gap_ms": round(self._max_gap_s * 1000.0, 3),
+                "gap_count": self._gap_count,
+                "gaps": list(self._gaps),
+            }
+
+
+def read_workflow_sensor(adb: Any, sensor: str, *, timeout: float) -> float | None:
+    """Return the hottest current HAL reading for `sensor`, or None. Cached readings have no known age."""
+    try:
+        text = adb.shell("dumpsys", "thermalservice", timeout=timeout)
+    except Exception:
+        return None
+    temps = [
+        zone["temp_c"]
+        for zone in parse_thermalservice(text)["zones"]
+        if zone["source"] == "hal" and zone["role"] == _WORKFLOW_SENSORS[sensor]
+    ]
+    return max(temps) if temps else None
+
+
+class _StoppableThread(threading.Thread):
+    def __init__(self, target: Callable[[threading.Event], None], name: str) -> None:
+        super().__init__(daemon=True, name=name)
+        self._body = target
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        self._body(self._stop_event)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self.is_alive():
+            self.join(3.0)
+
+
+@dataclass
+class _WorkflowRun:
+    """Mutable state of one run, kept outside the control flow so cleanup can always see it."""
+
+    guard: ThermalGuard
+    lease_lost: threading.Event
+    settled: bool = True
+    verdict: str = WORKFLOW_COMPLETED
+    abort: dict[str, Any] | None = None
+    stages: list[dict[str, Any]] = field(default_factory=list)
+    cooldown_waited_ms: float = 0.0
+
+    def halt_verdict(self) -> str | None:
+        if self.lease_lost.is_set():
+            return WORKFLOW_LEASE_LOST
+        return WORKFLOW_THERMAL_ABORT if self.guard.breach() is not None else None
+
+    def halt(self, verdict: str) -> None:
+        self.verdict = verdict
+        breach = self.guard.breach()
+        if verdict == WORKFLOW_THERMAL_ABORT and breach is not None:
+            self.abort = {
+                "reason": breach.reason,
+                "temp_c": breach.temp_c,
+                "sample_age_ms": breach.sample_age_ms,
+                "latency_ms": round((time.monotonic() - breach.since) * 1000.0, 3),
+            }
+
+
+def _wait_for_start(run: _WorkflowRun, timeout_s: float) -> bool:
+    started = time.monotonic()
+    try:
+        while not run.guard.try_start():
+            if verdict := run.halt_verdict():
+                run.halt(verdict)
+                return False
+            # The first sample always gets its chance, even with a zero timeout.
+            if run.guard.last_temp_c is not None and time.monotonic() - started >= timeout_s:
+                run.halt(WORKFLOW_COOLDOWN_TIMEOUT)
+                return False
+            time.sleep(_WORKFLOW_POLL_S)
+        return True
+    finally:
+        run.cooldown_waited_ms = round((time.monotonic() - started) * 1000.0, 3)
+
+
+def _run_workflow_stage(run: _WorkflowRun, adb: Any, stage: WorkflowStage, out_dir: Path | None) -> dict[str, Any]:
+    """Run one stage in a worker thread; interrupt it on a breach, a lost lease, or its deadline."""
+    cancel = threading.Event()
+    context = _StageContext(_InterruptibleAdb(adb, cancel), adb, cancel, float(stage.duration_s or 0.0), out_dir)
+    outcome: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _work() -> None:
+        try:
+            outcome["output"] = WORKFLOW_OPERATIONS[stage.op].run(context)
+        except _StageUnsettledError as exc:
+            outcome.update(error=str(exc), unsettled=True)
+        except Exception as exc:
+            outcome["error"] = str(exc) or type(exc).__name__
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_work, daemon=True, name="phonelab-workflow-stage")
+    started = time.monotonic()
+    interrupted_by: str | None = None
+    run.settled = False
+    try:
+        worker.start()  # inside the try: a signal can arrive before start() returns
+        while interrupted_by is None and not done.wait(_WORKFLOW_POLL_S):
+            interrupted_by = run.halt_verdict()
+            if interrupted_by is None and time.monotonic() - started >= stage.deadline_s:
+                interrupted_by = WORKFLOW_STAGE_TIMEOUT
+    finally:
+        cancel.set()
+        run.settled = done.wait(_STAGE_STOP_LIMIT_S) and not outcome.get("unsettled")
+
+    record: dict[str, Any] = {"elapsed_ms": round((time.monotonic() - started) * 1000.0, 3)}
+    # A breach or lost lease outranks how the stage itself ended.
+    verdict = run.halt_verdict() or interrupted_by
+    if verdict is None and "output" not in outcome:
+        verdict = WORKFLOW_STAGE_FAILED
+    if interrupted_by is not None:
+        record["status"] = "timed_out" if interrupted_by == WORKFLOW_STAGE_TIMEOUT else "aborted"
+    elif "output" in outcome:
+        record.update(status="completed", output=outcome["output"])
+    else:
+        record["status"] = "failed"
+    if not run.settled:
+        record["error"] = outcome.get("error") or "the stage did not stop in time"
+    elif record["status"] == "failed":
+        record["error"] = outcome["error"]
+    if verdict is not None:
+        run.halt(verdict)
+    return record
+
+
+def _authorize_workflow(adb: Any, key: str, spec: ThermalWorkflowSpec, pool_config: Any) -> str:
+    """Return the device role, or refuse before the lease and before anything reaches the device."""
+    from .devices import assert_lab_device
+    from .lock import LockError
+
+    role = resolve_device_role(device_key=key, serial=getattr(adb, "serial", None), pool_config=pool_config)
+    restricted = sorted({stage.op for stage in spec.stages if WORKFLOW_OPERATIONS[stage.op].roles == _LAB_ONLY})
+    if restricted:
+        try:
+            assert_lab_device(getattr(adb, "serial", None), pool_config)
+        except AdbError as exc:
+            raise LockError(
+                f"stage operation(s) {', '.join(restricted)} are lab-only: {exc}",
+                reason="role_forbidden",
+                retryable=False,
+                next_action="remove the lab-only stages, or use a device the owner listed as role 'lab'",
+                exit_code=3,
+            ) from None
+    return role
+
+
+def run_thermal_workflow(
+    adb: Any,
+    spec: ThermalWorkflowSpec,
+    *,
+    owner: str,
+    lock_dir: str | Path | None = None,
+    pool_config: Any = None,
+    out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the stages under one lease held from preflight until the post-checks have been proven.
+
+    The run takes its own lease and refuses a device that is already leased. A refused preflight raises
+    `LockError` or `OwnerHandoff` after giving the lease back. Every later outcome returns a result with a
+    `verdict`; when cleanup cannot be proven, the exit code is 20, and the journal and lease are kept.
+    """
+    from .exec_cmd import _signals_as_interrupt
+    from .lock import LockError, acquire_lock, device_lock_key, release_lock, renew_lock
+
+    if not isinstance(spec, ThermalWorkflowSpec):
+        raise TypeError("spec must be a ThermalWorkflowSpec; parse mappings with ThermalWorkflowSpec.from_spec")
+    if not isinstance(owner, str) or not owner.strip():
+        raise LockError("workflow owner must be non-empty", reason="invalid_owner", retryable=False, exit_code=2)
+    if out_dir is None and any(WORKFLOW_OPERATIONS[stage.op].writes_output for stage in spec.stages):
+        raise ValueError("out_dir is required when a stage writes a timeline")
+    key = device_lock_key(adb)
+    role = _authorize_workflow(adb, key, spec, pool_config)
+
+    # A unique owner means an existing lease is always refused, never silently joined and then released.
+    lease_owner = f"{owner.strip()}:thermal-{secrets.token_hex(4)}"
+    lease = acquire_lock(
+        key,
+        owner=lease_owner,
+        ttl_s=_WORKFLOW_LEASE_TTL_S,
+        lock_dir=lock_dir,
+        command="thermal-workflow",
+        session=True,
+        adb=adb,
+        pool_config=pool_config,
+        journal_role=role,
+        require_credentials=True,
+    )
+    credentials = {
+        "owner": lease_owner,
+        "token": lease["lease_token"],
+        "generation": lease["generation"],
+        "lock_dir": lock_dir,
+    }
+    journal_id = lease["session_journal_id"]
+    lease_lost = threading.Event()
+
+    def _heartbeat(stop: threading.Event) -> None:
+        while not stop.wait(_WORKFLOW_LEASE_TTL_S / 3.0):
+            try:
+                renew_lock(key, ttl_s=_WORKFLOW_LEASE_TTL_S, **credentials)
+            except LockError:
+                lease_lost.set()
+                return
+            except OSError:
+                continue  # transient host I/O; the next tick retries well inside the TTL
+
+    def _sample(stop: threading.Event) -> None:
+        sensor_adb = _InterruptibleAdb(adb, stop)
+        while not stop.is_set():
+            started = time.monotonic()
+            temp_c = read_workflow_sensor(sensor_adb, spec.sensor, timeout=spec.max_sample_age_ms / 1000.0)
+            if stop.is_set():
+                return
+            run.guard.record(temp_c, started_at=started)
+            if run.guard.breach() is not None:
+                return
+            stop.wait(max(0.0, started + spec.sample_interval_ms / 1000.0 - time.monotonic()))
+
+    def _release() -> dict[str, Any]:
+        """Prove the post-checks and only then drop the lease. A stage still running blocks both."""
+        return release_lock(
+            key, adb=adb, is_safe_inactive=None if run.settled else lambda: False, **credentials
+        )
+
+    heartbeat = _StoppableThread(_heartbeat, "phonelab-workflow-lease")
+    sampler = _StoppableThread(_sample, "phonelab-workflow-sensor")
+    # Replaced after preflight, so that slow state checks do not age the first sample.
+    run = _WorkflowRun(ThermalGuard(spec), lease_lost)
+    heartbeat.start()
+    try:
+        with _signals_as_interrupt():
+            try:
+                pre_checks = require_state_preconditions(key, spec.pre_checks, adb=adb)
+                if spec.post_checks:
+                    record_state_checks(
+                        key,
+                        [
+                            {"category": c.category, "target": c.target, "required": c.required}
+                            for c in spec.post_checks
+                        ],
+                        adb=adb,
+                        journal_id=journal_id,
+                        **credentials,
+                    )
+                run.guard = ThermalGuard(spec)
+                sampler.start()
+                started_ok = _wait_for_start(run, float(spec.cooldown_timeout_s))
+                for index, stage in enumerate(spec.stages, 1):
+                    base = {"index": index, "op": stage.op}
+                    if started_ok and run.verdict == WORKFLOW_COMPLETED and (halted := run.halt_verdict()):
+                        run.halt(halted)
+                    if not started_ok or run.verdict != WORKFLOW_COMPLETED:
+                        run.stages.append({**base, "status": "skipped"})
+                        continue
+                    stage_dir = Path(out_dir) / f"stage-{index:02d}" if out_dir is not None else None
+                    run.stages.append({**base, **_run_workflow_stage(run, adb, stage, stage_dir)})
+                sampler.stop()
+                if not lease_lost.is_set():
+                    record_workflow_verdict(key, run.verdict, journal_id=journal_id, **credentials)
+            except BaseException:
+                sampler.stop()
+                # The original error matters more; an unproven cleanup stays visible in the journal.
+                with contextlib.suppress(LockError, OwnerHandoff):
+                    _release()
+                raise
+
+            teardown = "restored"
+            handoff: dict[str, Any] | None = None
+            teardown_error: str | None = None
+            post_checks: list[dict[str, Any]] = []
+            released = False
+            if lease_lost.is_set():
+                # Without the lease this run may not touch the device; `lock reconcile` finishes the journal.
+                teardown = "quarantined"
+            else:
+                try:
+                    done = _release()
+                    released = bool(done["released"])
+                    for item in done.get("journal_summaries", []):
+                        post_checks += item.get("state_checks", [])
+                except OwnerHandoff as exc:
+                    teardown = "wait_restore"
+                    handoff = exc.to_payload(command="thermal-workflow")
+                    post_checks = list(exc.details.get("blocked_checks") or [])
+                except LockError as exc:
+                    teardown, teardown_error = "failed", str(exc)
+    finally:
+        heartbeat.stop()
+
+    exit_code = _WORKFLOW_EXIT_CODES[run.verdict]
+    if handoff is not None:
+        exit_code = OWNER_HANDOFF_EXIT_CODE
+    elif teardown == "failed" and exit_code == 0:
+        exit_code = 4
+    return redact_obj(
+        {
+            "schema": THERMAL_WORKFLOW_RESULT_SCHEMA,
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "verdict": run.verdict,
+            "device": key,
+            "role": role,
+            "limits": spec.limits(),
+            "sampling": run.guard.summary(),
+            "abort": run.abort,
+            "cooldown_waited_ms": run.cooldown_waited_ms,
+            "stages": run.stages,
+            "pre_checks": pre_checks,
+            "post_checks": post_checks,
+            "teardown": teardown,
+            "teardown_error": teardown_error,
+            "lease_released": released,
+            "handoff": handoff,
+        },
+        adb,
+    )
 
 
 def _format_vitals_human(sample: dict) -> str:
