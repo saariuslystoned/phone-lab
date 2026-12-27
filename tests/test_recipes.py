@@ -57,7 +57,7 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual({op["id"] for op in self.recipes["operations"]}, OPERATIONS)
 
     def test_command_catalog_is_unchanged(self) -> None:
-        self.assertEqual(self.payload["command_count"], 47)
+        self.assertEqual(self.payload["command_count"], 48)
         self.assertEqual(verify_typed_spec_parity(self.parser), [])
 
     def test_commands_and_examples_match_the_cli(self) -> None:

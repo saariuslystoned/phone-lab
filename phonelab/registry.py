@@ -29,9 +29,9 @@ EXIT_CODES: dict[str, str] = {
     "2": "usage, argument, selector conflict, or device resolution error",
     "3": "refused, assertion failure, stale ref, fault detected, or wedge detected",
     "4": "lock contention, busy process, quarantine, or power/thermal gate",
-    "30": "`exec`: device command exceeded --timeout and was killed (timeout_killed)",
+    "30": "`exec`, `push`: --timeout expired and the command was killed (timeout_killed)",
     "31": "`exec`: device command was silent past --stall-timeout and was killed (stall_timeout)",
-    "32": "`exec`: device stopped answering liveness probes (device_hung)",
+    "32": "`exec`, `push`: device stopped answering liveness probes (device_hung)",
     "20": (
         "reserved for structured owner handoffs "
         "(WAIT_UNLOCK, WAIT_AUTH, WAIT_USB_REPLUG, WAIT_RSA, WAIT_SETUP_WIZARD, WAIT_RESTORE)"
@@ -713,6 +713,22 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 required=False,
                 help="device command after --; one argument is a shell script, several are quoted verbatim",
             ),
+        ),
+    ),
+    CommandSpec(
+        path=("push",),
+        summary="copy one host file to the device under a held lease and verify its SHA-256 (lab devices only)",
+        mode="typed",
+        requires_device=True,
+        mutating=True,
+        uses_lock=True,
+        evidence_class="interaction",
+        exit_codes=("0", "1", "2", "3", "4", "30", "32"),
+        args=(
+            ArgSpec(dest="local_path", kind="str", required=True, help="host file to copy"),
+            ArgSpec(dest="remote_path", kind="str", required=True, help="target below /data/local/tmp/ or /sdcard/Download/; a trailing / keeps the local file name"),
+            ArgSpec(dest="timeout", flags=("--timeout",), kind="float", default=120.0, help="limit in seconds for the copy and its check before it is stopped (default 120)"),
+            ArgSpec(dest="renew_lease", flags=("--renew-lease",), kind="bool", action="store_true", default=False, help="keep the held lease renewed during the copy"),
         ),
     ),
     CommandSpec(

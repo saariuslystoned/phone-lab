@@ -49,7 +49,7 @@ printf '%s\\n' "$*" >> "$state/calls"
 [ "$1" = shell ] || exit 64
 shift
 case "$*" in
-  *phonelab-exec-*|"for p in "*) PATH="{bin}:$PATH" exec /bin/sh -c "$*" ;;
+  *phonelab-exec-*|"for n in "*) PATH="{bin}:$PATH" exec /bin/sh -c "$*" ;;
   "dumpsys thermalservice")
     [ -f "$state/sensor_hangs" ] && exec sleep 30
     echo "Current temperatures from HAL:"
@@ -61,6 +61,19 @@ case "$*" in
   "cat /proc/sys/kernel/random/boot_id") echo boot-1 ;;
   *) exit 0 ;;
 esac
+"""
+
+FAKE_PS = """\
+#!{python} -ES
+import os, subprocess, sys
+assert sys.argv[1] == "-s" and sys.argv[3:] == ["-o", "pgid="], sys.argv
+wanted = [int(sid) for sid in sys.argv[2].split(",")]
+for pid in subprocess.run(["/bin/ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
+    try:
+        if os.getsid(int(pid)) in wanted:
+            print(f"{{os.getpgid(int(pid)):5}}")
+    except OSError:
+        pass
 """
 
 FAKE_TIMEOUT = """\
@@ -98,9 +111,10 @@ def setUpModule():
     unittest.addModuleCleanup(tmp.cleanup)
     _TOOLS = Path(tmp.name).resolve()
     _script(_TOOLS / "adb", FAKE_ADB.format(bin=_TOOLS))
+    _script(_TOOLS / "ps", FAKE_PS.format(python=sys.executable))
     _script(_TOOLS / "timeout", FAKE_TIMEOUT.format(python=sys.executable))
     env = {**os.environ, "FAKE_DEVICE_STATE": str(_TOOLS)}
-    for argv in (["adb", "-s", SERIAL, "shell", "true"], ["timeout", "-k", "1", "5", "true"]):
+    for argv in (["adb", "-s", SERIAL, "shell", "true"], ["ps", "-s", str(os.getsid(0)), "-o", "pgid="], ["timeout", "-k", "1", "5", "true"]):
         subprocess.run([str(_TOOLS / argv[0]), *argv[1:]], env=env, check=True)
 
 
@@ -282,7 +296,7 @@ class SpecTests(unittest.TestCase):
             {op: "personal" in entry.roles for op, entry in WORKFLOW_OPERATIONS.items()},
             {"vitals.sample": True, "faults.check-gpu": True, "telemetry.run": True, "exec.cpu-load": False},
         )
-        self.assertEqual(build_describe_payload(build_parser())["command_count"], 47)
+        self.assertEqual(build_describe_payload(build_parser())["command_count"], 48)
 
 
 class WorkflowCase(unittest.TestCase):
