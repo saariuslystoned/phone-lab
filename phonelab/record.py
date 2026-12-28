@@ -4,43 +4,76 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any, Sequence
 
 from . import displays as display_model
 from .adb import Adb, AdbError
-from .capture import CaptureError, analyze_frame_nonblack
+from .capture import CaptureError, analyze_frame_nonblack, assert_foreground_uninterrupted
 from .displays import Display
+from .handoff import OWNER_HANDOFF_EXIT_CODE, OwnerHandoff
 
 RECORD_SCHEMA = "phone-lab.record.v1"
+PROBE_TIMEOUT_FLOOR_S = 30.0
+PROBE_TIMEOUT_CAP_S = 180.0
 
 
 class RecordError(Exception):
     """Screen recording or verification failed."""
 
 
-def _probe_video(local_mp4: Path, ffprobe: str = "ffprobe") -> dict:
-    """Verify MP4 has a valid non-empty video stream using ffprobe."""
-    argv = [
-        ffprobe,
-        "-v", "error",
-        "-select_streams", "v:0",
-        "-count_frames",
-        "-show_entries", "stream=codec_name,width,height,nb_read_frames,nb_frames,duration",
-        "-show_entries", "format=duration,size",
-        "-of", "json",
-        str(local_mp4),
-    ]
+def _parse_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_float(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
+
+
+def _probe_timeout_s(
+    local_mp4: Path,
+    *,
+    expected_duration_s: float | None = None,
+    floor_s: float = PROBE_TIMEOUT_FLOOR_S,
+    cap_s: float = PROBE_TIMEOUT_CAP_S,
+) -> float:
+    """Compute a bounded, file-size and duration-scaled ffprobe timeout."""
+    min_t = max(1.0, float(floor_s))
+    max_t = max(min_t, float(cap_s))
+    try:
+        size_bytes = max(0, int(local_mp4.stat().st_size))
+    except OSError:
+        size_bytes = 0
+    size_mib = size_bytes / (1024.0 * 1024.0)
+    dur_s = max(0.0, _parse_float(expected_duration_s))
+    scaled = min_t + (size_mib / 10.0) + (dur_s * 0.25)
+    return round(min(max_t, max(min_t, scaled)), 2)
+
+
+def _run_ffprobe(argv: list[str], *, local_mp4: Path, ffprobe: str, timeout_s: float) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
     except OSError as exc:
         raise RecordError(f"could not run {ffprobe}: {exc}") from None
     except subprocess.TimeoutExpired:
-        raise RecordError(f"{ffprobe} timed out inspecting {local_mp4.name}") from None
+        raise RecordError(f"{ffprobe} timed out inspecting {local_mp4.name} after {timeout_s:g}s") from None
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:240]
@@ -50,26 +83,77 @@ def _probe_video(local_mp4: Path, ffprobe: str = "ffprobe") -> dict:
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError as exc:
         raise RecordError(f"ffprobe returned invalid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise RecordError("ffprobe returned non-object JSON")
+    return data
 
+
+def _probe_video(
+    local_mp4: Path,
+    ffprobe: str = "ffprobe",
+    *,
+    expected_duration_s: float | None = None,
+    probe_timeout_s: float | None = None,
+) -> dict:
+    """Verify MP4 has a valid non-empty video stream using fast metadata or packet-header ffprobe."""
+    timeout_s = (
+        max(1.0, float(probe_timeout_s))
+        if probe_timeout_s is not None
+        else _probe_timeout_s(local_mp4, expected_duration_s=expected_duration_s)
+    )
+
+    # Pass 1: fast container metadata probe (no pixel decoding, no packet scan).
+    fast_argv = [
+        ffprobe,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height,nb_frames,duration",
+        "-show_entries", "format=duration,size",
+        "-of", "json",
+        str(local_mp4),
+    ]
+    data = _run_ffprobe(fast_argv, local_mp4=local_mp4, ffprobe=ffprobe, timeout_s=timeout_s)
     streams = data.get("streams") or []
     if not streams:
         raise RecordError("ffprobe found no video stream")
     stream = streams[0]
     fmt = data.get("format") or {}
 
-    width = int(stream.get("width") or 0)
-    height = int(stream.get("height") or 0)
-    raw_frames = stream.get("nb_read_frames") or stream.get("nb_frames") or 0
-    try:
-        frame_count = int(raw_frames)
-    except (TypeError, ValueError):
-        frame_count = 0
+    codec = stream.get("codec_name")
+    width = _parse_int(stream.get("width"))
+    height = _parse_int(stream.get("height"))
+    duration = _parse_float(stream.get("duration")) or _parse_float(fmt.get("duration"))
+    frame_count = _parse_int(stream.get("nb_frames"))
+    frame_count_source = "container_nb_frames"
 
-    raw_dur = stream.get("duration") or fmt.get("duration") or 0
-    try:
-        duration = float(raw_dur)
-    except (TypeError, ValueError):
-        duration = 0.0
+    # Pass 2: fallback to packet-header scan (still no software pixel decode) when nb_frames is omitted.
+    if frame_count <= 0:
+        packet_argv = [
+            ffprobe,
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-count_packets",
+            "-show_entries", "stream=codec_name,width,height,nb_read_packets,nb_frames,duration",
+            "-show_entries", "format=duration,size",
+            "-of", "json",
+            str(local_mp4),
+        ]
+        pkt_data = _run_ffprobe(packet_argv, local_mp4=local_mp4, ffprobe=ffprobe, timeout_s=timeout_s)
+        pkt_streams = pkt_data.get("streams") or []
+        if not pkt_streams:
+            raise RecordError("ffprobe found no video stream")
+        pkt_stream = pkt_streams[0]
+        pkt_fmt = pkt_data.get("format") or {}
+
+        codec = codec or pkt_stream.get("codec_name")
+        if width <= 0:
+            width = _parse_int(pkt_stream.get("width"))
+        if height <= 0:
+            height = _parse_int(pkt_stream.get("height"))
+        if duration <= 0.0:
+            duration = _parse_float(pkt_stream.get("duration")) or _parse_float(pkt_fmt.get("duration"))
+        frame_count = _parse_int(pkt_stream.get("nb_read_packets")) or _parse_int(pkt_stream.get("nb_frames"))
+        frame_count_source = "packet_count"
 
     if width <= 0 or height <= 0:
         raise RecordError(f"invalid video dimensions: {width}x{height}")
@@ -79,11 +163,12 @@ def _probe_video(local_mp4: Path, ffprobe: str = "ffprobe") -> dict:
         raise RecordError(f"video has non-positive duration ({duration})")
 
     return {
-        "codec": stream.get("codec_name"),
+        "codec": codec,
         "width": width,
         "height": height,
         "frame_count": frame_count,
         "duration_s": round(duration, 4),
+        "frame_count_source": frame_count_source,
     }
 
 
@@ -143,12 +228,25 @@ def record_clip(
     min_bytes: int = 10_000,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
+    probe_timeout_s: float | None = None,
+    focus_guard: bool = False,
+    allowed_packages: Sequence[str] = (),
 ) -> dict:
     """Record a screenrecord MP4 clip on a resolved display, pull, probe, extract keyframe, and clean up device temp files."""
     redact = getattr(adb, "redact", lambda s: s)
     dur = int(duration_s)
     if dur <= 0:
         return {"ok": False, "schema": RECORD_SCHEMA, "error": "duration_s must be > 0", "exit_code": 1}
+
+    allowed = tuple(str(p).strip() for p in (allowed_packages or ()) if str(p).strip())
+    pre_guard: dict[str, Any] | None = None
+    post_guard: dict[str, Any] | None = None
+    if focus_guard:
+        pre_guard = assert_foreground_uninterrupted(
+            adb,
+            allowed_packages=allowed,
+            phase="pre_record",
+        )
 
     try:
         all_displays = displays if displays is not None else display_model.inventory(adb)
@@ -190,7 +288,16 @@ def record_clip(
 
     try:
         adb.shell(*cmd, timeout=max(30.0, float(dur) + 30.0))
-        pull_res = adb._run(adb._prefix() + ["pull", remote_path, str(local_mp4)], timeout=60)
+        if focus_guard:
+            post_guard = assert_foreground_uninterrupted(
+                adb,
+                allowed_packages=allowed,
+                phase="post_record",
+            )
+        pull_res = adb._run(
+            adb._prefix() + ["pull", remote_path, str(local_mp4)],
+            timeout=max(60.0, float(dur) + 60.0),
+        )
         if pull_res.returncode != 0:
             detail = (getattr(pull_res, "stderr", "") or getattr(pull_res, "stdout", "") or "").strip()[:200]
             raise RecordError(f"adb pull failed (exit {pull_res.returncode}): {detail}")
@@ -210,7 +317,12 @@ def record_clip(
             mp4_bytes = len(raw_mp4)
             mp4_sha256 = hashlib.sha256(raw_mp4).hexdigest()
             try:
-                probe_info = _probe_video(local_mp4, ffprobe=ffprobe)
+                probe_info = _probe_video(
+                    local_mp4,
+                    ffprobe=ffprobe,
+                    expected_duration_s=dur,
+                    probe_timeout_s=probe_timeout_s,
+                )
                 if extract_keyframe or assert_nonblack:
                     kf_png = _extract_keyframe(local_mp4, keyframe_path, ffmpeg=ffmpeg)
                     nonblack_info = analyze_frame_nonblack(kf_png, min_bytes=min_bytes)
@@ -233,17 +345,29 @@ def record_clip(
         "width": probe_info["width"] if probe_info else None,
         "height": probe_info["height"] if probe_info else None,
         "frame_count": probe_info["frame_count"] if probe_info else None,
+        "frame_count_source": probe_info.get("frame_count_source") if probe_info else None,
         "duration_s": probe_info["duration_s"] if probe_info else None,
         "keyframe_png": redact(str(keyframe_path)) if (keyframe_path and keyframe_path.is_file()) else None,
         "nonblack": nonblack_info,
         "manifest_path": redact(str(manifest_path)),
         "exit_code": 0 if ok else 1,
     }
+    if focus_guard:
+        result["focus_guard"] = {
+            "enabled": True,
+            "ok": True,
+            "allowed_packages": list(allowed),
+            "pre": pre_guard,
+            "post": post_guard,
+        }
     if error_msg is not None:
         result["error"] = redact(error_msg)
 
     manifest_path.write_text(redact(json.dumps(result, indent=2)))
     return result
+
+
+record_screen = record_clip
 
 
 def register_record_cli(subparsers: argparse._SubParsersAction, device_parent: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -260,6 +384,17 @@ def register_record_cli(subparsers: argparse._SubParsersAction, device_parent: a
     rec.add_argument("--size", default=None, help="screenrecord --size WIDTHxHEIGHT")
     rec.add_argument("--no-keyframe", action="store_true", help="skip writing keyframe PNG")
     rec.add_argument("--no-assert-nonblack", action="store_true", help="do not fail when keyframe looks black/blank")
+    rec.add_argument(
+        "--focus-guard",
+        action="store_true",
+        help="fail closed (exit 20) on active call, expanded notification shade, or non-allowed foreground",
+    )
+    rec.add_argument(
+        "--allowed-package",
+        action="append",
+        default=[],
+        help="allowed foreground package for focus guard (repeatable; implies --focus-guard)",
+    )
     if "--json" not in rec._option_string_actions:
         rec.add_argument("--json", action="store_true", help="print result JSON to stdout")
     if "--runs-dir" not in rec._option_string_actions:
@@ -272,17 +407,28 @@ def register_record_cli(subparsers: argparse._SubParsersAction, device_parent: a
 def handle_record_cli(args: argparse.Namespace, adb: Adb, device_dir: Path) -> int:
     """Execute `phonelab record` and return the process exit code."""
     redact = getattr(adb, "redact", lambda s: s)
-    result = record_clip(
-        adb,
-        duration_s=args.duration,
-        display_selector=args.display,
-        out_path=args.out,
-        bit_rate=args.bit_rate,
-        size=args.size,
-        extract_keyframe=not args.no_keyframe,
-        assert_nonblack=not args.no_assert_nonblack,
-        device_dir=device_dir,
-    )
+    allowed_packages = tuple(getattr(args, "allowed_package", None) or ())
+    focus_guard = bool(getattr(args, "focus_guard", False) or allowed_packages)
+    try:
+        result = record_clip(
+            adb,
+            duration_s=args.duration,
+            display_selector=args.display,
+            out_path=args.out,
+            bit_rate=args.bit_rate,
+            size=args.size,
+            extract_keyframe=not args.no_keyframe,
+            assert_nonblack=not args.no_assert_nonblack,
+            device_dir=device_dir,
+            focus_guard=focus_guard,
+            allowed_packages=allowed_packages,
+        )
+    except OwnerHandoff as exc:
+        if getattr(args, "json", False):
+            print(redact(json.dumps(exc.to_payload(command="record"), indent=2)))
+        else:
+            print(redact(exc.format_text()), file=sys.stderr)
+        return OWNER_HANDOFF_EXIT_CODE
     if args.json:
         print(redact(json.dumps(result, indent=2)))
     elif result.get("ok"):

@@ -4,7 +4,7 @@
 
 Schema: `phonelab.cli-schema.v1` | Result: `phonelab.result.v1` | Metrics: `phonelab.invocation.v1`.
 Commands: **48** (**18** typed, **30** compat).
-Describe fingerprint (SHA-256): `5c72f3faa84b622ee46bbe952a20ff9d364058629621adce0a35e23af8593e5f`.
+Describe fingerprint (SHA-256): `aa1d99a1a85a36632ffef50eac3694e3be4609cbdd9bc4bbdbaa5e3d7d069b66`.
 
 Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 
@@ -87,7 +87,7 @@ Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 
 ## Typed Command Key Flags
 
-- `capture`: `--display`, `--out`, `--assert-nonblack`, `--min-bytes`, `--crop-status-bar`, `--burst`, `--interval-ms`, `--runs-dir`, `--device-tag`
+- `capture`: `--display`, `--out`, `--assert-nonblack`, `--min-bytes`, `--crop-status-bar`, `--burst`, `--interval-ms`, `--focus-guard`, `--allowed-package`, `--runs-dir`, `--device-tag`
 - `check-maps`: `<package> *`, `<lib_pattern> *`, `--pid`, `--evidence`, `--claim (library_loaded|active_renderer)`, `--best-effort`
 - `devices`: `--pool`, `--adb-only`, `--pool-config`, `--host`
 - `exec`: `--timeout`, `--kill-after`, `--host-grace`, `--probe-interval`, `--probe-timeout`, `--probe-failures`, `--stall-timeout`, `--renew-lease`, `--capture-faults`, `--no-capture-faults`, `--recover-reboot`, `<exec_cmd>`
@@ -101,7 +101,7 @@ Always invoke with a trusted safe-path runtime (see [../SKILL.md](../SKILL.md)).
 - `lock status`: `--device-key`, `--pool-config`
 - `pull`: `<remote_path> *`, `<local_path> *`
 - `push`: `<local_path> *`, `<remote_path> *`, `--timeout`, `--renew-lease`
-- `record`: `--duration`, `--display`, `--out`, `--bit-rate`, `--size`, `--no-keyframe`, `--no-assert-nonblack`, `--runs-dir`, `--device-tag`
+- `record`: `--duration`, `--display`, `--out`, `--bit-rate`, `--size`, `--no-keyframe`, `--no-assert-nonblack`, `--focus-guard`, `--allowed-package`, `--runs-dir`, `--device-tag`
 - `swipe`: `<coords>`, `--display`, `--from`, `--to`, `--from-pct`, `--to-pct`, `--duration`
 - `tap`: `<logical_id>`, `<target>`, `--xy`, `--pct`, `--display`, `--expect-ref`, `--include-system`, `--treedump-jar`, `--app`, `--fallback-uiautomator`, `--no-fallback`
 - `tree`: `<logical_id> *`, `--treedump-jar`, `--app`, `--fallback-uiautomator`, `--no-fallback`

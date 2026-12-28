@@ -7,7 +7,7 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **48** commands (**18** typed, **30** compat).
-Describe fingerprint (SHA-256): `5c72f3faa84b622ee46bbe952a20ff9d364058629621adce0a35e23af8593e5f`.
+Describe fingerprint (SHA-256): `aa1d99a1a85a36632ffef50eac3694e3be4609cbdd9bc4bbdbaa5e3d7d069b66`.
 
 ## Safety Boundaries
 
@@ -114,6 +114,8 @@ capture one or a burst of still PNGs from a display.
 | `--crop-status-bar` | `bool` | no | `false` | — | crop display status_bar_px from top of PNG |
 | `--burst` | `int` | no | `1` | — | number of frames to capture |
 | `--interval-ms` | `int` | no | `500` | — | delay between burst frames in ms |
+| `--focus-guard` | `bool` | no | `false` | — | fail closed (exit 20) on active call, expanded notification shade, or non-allowed foreground |
+| `--allowed-package` | `list` | no | `[]` | — | allowed foreground package for focus guard (repeatable; implies --focus-guard) |
 | `--runs-dir` | `str` | no | `runs/phone-lab-runs` | — | — |
 | `--device-tag` | `str` | no | — | — | override the device tag (derived from model by default) |
 
@@ -280,6 +282,8 @@ record a verified screenrecord MP4 clip from a display.
 | `--size` | `str` | no | — | — | screenrecord --size WIDTHxHEIGHT |
 | `--no-keyframe` | `bool` | no | `false` | — | skip writing keyframe PNG |
 | `--no-assert-nonblack` | `bool` | no | `false` | — | do not fail when keyframe looks black/blank |
+| `--focus-guard` | `bool` | no | `false` | — | fail closed (exit 20) on active call, expanded notification shade, or non-allowed foreground |
+| `--allowed-package` | `list` | no | `[]` | — | allowed foreground package for focus guard (repeatable; implies --focus-guard) |
 | `--runs-dir` | `str` | no | `runs/phone-lab-runs` | — | — |
 | `--device-tag` | `str` | no | — | — | override the device tag (derived from model by default) |
 

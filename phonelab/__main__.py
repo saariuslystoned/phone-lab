@@ -890,9 +890,15 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(adb.redact(json.dumps(displays, indent=2)))
         return 0
     if args.command == "capture":
-        return handle_capture_cli(args, adb, device_dir)
+        try:
+            return handle_capture_cli(args, adb, device_dir)
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command="capture")
     if args.command == "record":
-        return handle_record_cli(args, adb, device_dir)
+        try:
+            return handle_record_cli(args, adb, device_dir)
+        except OwnerHandoff as exc:
+            return _emit_handoff(args, exc, adb=adb, command="record")
     if args.command in DRIVING_COMMANDS or args.command in ("stage-driver", "pull", "rm-staged"):
         handler = handle_driving_cli if args.command in DRIVING_COMMANDS else handle_staging_cli
         try:
