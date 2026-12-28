@@ -15,9 +15,11 @@ Strict lock acquisition ordering (deadlock-free):
 from __future__ import annotations
 
 import contextvars
+import ctypes
 import errno
 import fcntl
 import hashlib
+import hmac
 import inspect
 import io
 import json
@@ -90,6 +92,12 @@ NETWORK_FS_TYPES = frozenset(
 )
 _NETWORK_FS_PREFIXES = ("nfs", "smb", "cifs")
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_LOCAL_HOST_ALIASES = _LOCAL_HOSTS | {"local"}
+# Suffixes that DHCP and mDNS add to, or drop from, one machine's name. A real domain is never ignored.
+_LOCAL_ONLY_SUFFIXES = (".local", ".localdomain", ".lan", ".home.arpa")
+_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+_MACHINE_ID_RE = re.compile(r"(?!0{32})[0-9a-f]{32}")
+_INITIAL_PID_NAMESPACE = "pid:[4026531836]"  # PROC_PID_INIT_INO; every container has another one
 _LOCAL_SOCKET_PREFIXES = ("localfilesystem:", "localabstract:", "localreserved:")
 _SECRET_RECORD_KEYS = frozenset({"lease_token", "token", "token_sha256"})
 
@@ -212,7 +220,77 @@ def _aux_paths_for(lock_dir: Path, device: str) -> tuple[Path, Path, Path]:
 
 
 def _local_host_id() -> str:
+    """Return this host's identity: an explicit `PHONELAB_HOST`, else the OS hostname."""
+    declared = os.environ.get("PHONELAB_HOST", "").strip()
+    # "local" and "localhost" mean "whichever host this is", so they identify nothing.
+    if declared and declared.casefold() not in _LOCAL_HOST_ALIASES:
+        return declared
     return socket.gethostname().strip()
+
+
+def _read_machine_id() -> str | None:
+    """Return the OS machine identity, or None when there is none that names exactly one host."""
+    if sys.platform == "darwin":
+
+        class _Timespec(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+        raw = (ctypes.c_ubyte * 16)()
+        try:
+            failed = ctypes.CDLL(None).gethostuuid(raw, ctypes.byref(_Timespec(1, 0)))
+        except (OSError, AttributeError):
+            return None
+        return bytes(raw).hex() if not failed and any(raw) else None
+    try:
+        # Containers often share their image's machine ID, so there it does not tell hosts apart.
+        if os.readlink("/proc/self/ns/pid") != _INITIAL_PID_NAMESPACE:
+            return None
+    except OSError:
+        return None
+    for path in _MACHINE_ID_PATHS:
+        try:
+            text = Path(path).read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            continue
+        if _MACHINE_ID_RE.fullmatch(text):
+            return text
+    return None
+
+
+def _local_host_fingerprint() -> str | None:
+    """Return a keyed, truncated hash of the machine identity. The identity itself is never stored or shown.
+
+    There is no hostname fallback: hostnames change, and a fingerprint that changes with them proves nothing.
+    """
+    machine_id = _read_machine_id()
+    if machine_id is None:
+        return None
+    return hmac.new(b"phonelab.host-fingerprint.v1", machine_id.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+
+
+def _fingerprint_for(*hosts: str | None) -> str | None:
+    """Return the fingerprint for a new record, but only when every given host name is this host."""
+    if all(host is None or _authority_host_matches(host) for host in hosts):
+        return _local_host_fingerprint()
+    return None
+
+
+def _compare_fingerprint(record: Mapping[str, Any]) -> bool | None:
+    """Return whether `record` was written by this machine, or None when either side is unknown."""
+    recorded = record.get("host_fingerprint")
+    if not isinstance(recorded, str) or not recorded:
+        return None
+    local = _local_host_fingerprint()
+    return None if local is None else recorded == local
+
+
+def _is_local_holder(record: Mapping[str, Any]) -> bool:
+    """True when the PIDs in `record` belong to this host."""
+    host = record.get("host")
+    if not isinstance(host, str) or not host:
+        return False
+    same_machine = _compare_fingerprint(record)
+    return same_machine if same_machine is not None else host in (_local_host_id(), socket.gethostname())
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -344,28 +422,85 @@ def check_lock_fs_local(
         )
 
 
+def _strip_local_suffix(host: str) -> str:
+    clean = host.strip().rstrip(".").casefold()
+    for suffix in _LOCAL_ONLY_SUFFIXES:
+        if clean.endswith(suffix) and clean != suffix:
+            return clean[: -len(suffix)]
+    return clean
+
+
+def _macos_host_aliases() -> list[str]:
+    """Return the names macOS gives this host apart from `gethostname()`, which DHCP can override."""
+    if sys.platform != "darwin":
+        return []
+    names: list[str] = []
+    for key in ("LocalHostName", "HostName"):
+        try:
+            proc = subprocess.run(
+                ["/usr/sbin/scutil", "--get", key], capture_output=True, text=True, timeout=3.0, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            names.append(proc.stdout.strip())
+    return names
+
+
 def _authority_host_matches(
     target: str,
     *,
     local_host: str | None = None,
     allow_local_alias: bool = False,
 ) -> bool:
+    """Compare host names. An explicit `local_host` must match exactly; no alias of this host applies."""
     clean = target.strip().casefold()
     if not clean:
         return True
-    if allow_local_alias and clean in ("local", "localhost", "127.0.0.1", "::1"):
+    if allow_local_alias and clean in _LOCAL_HOST_ALIASES:
         return True
     eff_local = (local_host or _local_host_id()).strip().casefold()
     if clean == eff_local:
         return True
-    if local_host is None:
-        short_local = eff_local.split(".", 1)[0]
-        if short_local and clean == short_local:
-            return True
-        env_host = os.environ.get("PHONELAB_HOST", "").strip().casefold()
-        if env_host and clean == env_host:
-            return True
-    return False
+    if local_host is not None:
+        return False
+    hostname = socket.gethostname().strip().casefold()
+    env_host = os.environ.get("PHONELAB_HOST", "").strip().casefold()
+    if clean in {hostname, hostname.split(".", 1)[0], env_host}:
+        return True
+    base = _strip_local_suffix(clean)
+    if base in (_strip_local_suffix(eff_local), _strip_local_suffix(hostname)):
+        return True
+    return any(base == _strip_local_suffix(alias) for alias in _macos_host_aliases())
+
+
+def _record_authority_matches(
+    record: Mapping[str, Any],
+    *,
+    lock_root: Path | None = None,
+    local_host: str | None = None,
+) -> bool:
+    """True when this host is the authority for a lock or journal record.
+
+    A fingerprint outranks the hostname, which can change under a live lease and can be shared by two
+    machines. It admits a renamed host only for a record read from `lock_root` on a local filesystem.
+    """
+    auth = record.get("authority_host")
+    if not isinstance(auth, str) or not auth.strip():
+        return True
+    if local_host is not None:
+        return _authority_host_matches(auth, local_host=local_host)
+    if auth.strip().casefold() == os.environ.get("PHONELAB_HOST", "").strip().casefold():
+        return True
+    same_machine = _compare_fingerprint(record)
+    if same_machine is False:
+        return False
+    if _authority_host_matches(auth):
+        return True
+    if not same_machine or lock_root is None:
+        return False
+    fs_type = detect_mount_fs_type(lock_root)
+    return fs_type is not None and not _is_network_fs_type(fs_type)
 
 
 def check_authority_host(
@@ -373,8 +508,12 @@ def check_authority_host(
     pool_host: str | None = None,
     existing_lock: Mapping[str, Any] | None = None,
     local_host: str | None = None,
+    lock_root: Path | None = None,
 ) -> None:
-    """Reject conflicting authority hosts between pool config, live lock metadata, and local host."""
+    """Reject conflicting authority hosts between pool config, live lock metadata, and local host.
+
+    `lock_root` is the directory `existing_lock` was read from. A pool host is matched by name only.
+    """
     eff_local = (local_host or _local_host_id()).strip()
     if pool_host and pool_host.strip() and not _authority_host_matches(
         pool_host, local_host=local_host, allow_local_alias=True
@@ -385,17 +524,16 @@ def check_authority_host(
             retryable=False,
             next_action=f"execute phonelab directly on authoritative host {pool_host.strip()!r}",
         )
-    if existing_lock is not None:
-        auth = existing_lock.get("authority_host")
-        if isinstance(auth, str) and auth.strip() and not _authority_host_matches(
-            auth, local_host=local_host, allow_local_alias=False
-        ):
-            raise LockError(
-                f"authority conflict: lock belongs to host {auth.strip()!r}, not local host {eff_local!r}",
-                reason="authority_conflict",
-                retryable=False,
-                next_action=f"execute phonelab directly on authoritative host {auth.strip()!r}",
-            )
+    if existing_lock is not None and not _record_authority_matches(
+        existing_lock, lock_root=lock_root, local_host=local_host
+    ):
+        auth = str(existing_lock["authority_host"]).strip()
+        raise LockError(
+            f"authority conflict: lock belongs to host {auth!r}, not local host {eff_local!r}",
+            reason="authority_conflict",
+            retryable=False,
+            next_action=f"execute phonelab directly on authoritative host {auth!r}",
+        )
 
 
 def validate_authority(
@@ -410,7 +548,9 @@ def validate_authority(
     """Run all D3 single-host authority checks."""
     check_adb_server_authority(env)
     check_lock_fs_local(lock_dir, fs_type_probe=fs_type_probe)
-    check_authority_host(pool_host=pool_host, existing_lock=existing_lock, local_host=local_host)
+    check_authority_host(
+        pool_host=pool_host, existing_lock=existing_lock, local_host=local_host, lock_root=lock_dir
+    )
 
 
 def _token_digest(token: str) -> str:
@@ -665,8 +805,7 @@ def is_session_owned_helper(
     eff_pgid = os.getpgrp() if pgid is None else int(pgid)
     holder_pid = existing_lock.get("pid")
     holder_pgid = existing_lock.get("managed_pgid") or existing_lock.get("pgid")
-    holder_host = existing_lock.get("host")
-    if isinstance(holder_host, str) and holder_host and holder_host != _local_host_id():
+    if existing_lock.get("host") and not _is_local_holder(existing_lock):
         return False
 
     # Leases requiring credentials (lock run / auto short lease) demand exact token + generation.
@@ -886,12 +1025,10 @@ def _detect_stale_reason(
     """Return `'expired_holder'` or `'dead_holder_pid'` when `data` is stale, else `None`."""
     if not _is_live_lock(data, now=now):
         return "expired_holder"
-    holder_host = data.get("host")
     holder_pid = data.get("pid")
-    eff_host = current_host if current_host is not None else socket.gethostname()
+    same_host = data.get("host") == current_host if current_host is not None else _is_local_holder(data)
     if (
-        isinstance(holder_host, str)
-        and holder_host == eff_host
+        same_host
         and isinstance(holder_pid, int)
         and not isinstance(holder_pid, bool)
     ):
@@ -940,6 +1077,7 @@ def _build_lock_payload(
     managed_pgid: int | None = None,
     pgid: int | None = None,
     token_probe: Callable[[int], str | None] | None = None,
+    host_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     acq_epoch = acquired_at_epoch if acquired_at_epoch is not None else now
     acq_iso = acquired_at or _iso_utc(acq_epoch)
@@ -947,10 +1085,12 @@ def _build_lock_payload(
     eff_ttl = float(ttl_s)
     exp_epoch = now + eff_ttl
     eff_pid = int(pid) if pid is not None else None
-    eff_host = host if host is not None else socket.gethostname()
+    eff_host = host if host is not None else _local_host_id()
     eff_authority = authority_host if authority_host is not None else eff_host
     eff_token = process_start_token
-    if eff_token is None and eff_pid is not None and eff_host == socket.gethostname():
+    if eff_token is None and eff_pid is not None and _is_local_holder(
+        {"host": eff_host, "host_fingerprint": host_fingerprint}
+    ):
         probe = token_probe or _get_process_start_token
         eff_token = probe(eff_pid)
     minutes_raw = eff_ttl / 60.0
@@ -992,6 +1132,8 @@ def _build_lock_payload(
         payload["token_sha256"] = token_sha256
     if pgid is not None:
         payload["pgid"] = int(pgid)
+    if isinstance(host_fingerprint, str) and host_fingerprint:
+        payload["host_fingerprint"] = host_fingerprint
     if managed_pgid is not None:
         payload["managed_pgid"] = int(managed_pgid)
     return payload
@@ -1085,7 +1227,7 @@ def _persist_stale_quarantine(
             "quarantine_reason": stale_reason,
             "quarantined_at": _iso_utc(now),
             "quarantined_at_epoch": now,
-            "detected_by_host": socket.gethostname(),
+            "detected_by_host": _local_host_id(),
             "detected_by_pid": os.getpid(),
             "stale_holder": sanitized_holder,
         }
@@ -1215,13 +1357,8 @@ def lock_status(
             and not _authority_host_matches(pool_host, local_host=local_host, allow_local_alias=True)
         ):
             authority_conflict = True
-        if (
-            lock_data is not None
-            and isinstance(lock_data.get("authority_host"), str)
-            and lock_data["authority_host"].strip()
-            and not _authority_host_matches(
-                lock_data["authority_host"], local_host=local_host, allow_local_alias=False
-            )
+        if lock_data is not None and not _record_authority_matches(
+            lock_data, lock_root=resolved, local_host=local_host
         ):
             authority_conflict = True
 
@@ -1397,7 +1534,7 @@ def acquire_lock(
 
         if existing is not None:
             if not force:
-                check_authority_host(pool_host=pool_host, existing_lock=existing)
+                check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
             if existing.get("owner") != owner and not force:
                 raise LockError(
                     f"device {key} is locked by {existing.get('owner')!r} until {existing.get('expires_at')}",
@@ -1457,6 +1594,11 @@ def acquire_lock(
                     lease_id=existing.get("lease_id"),
                     note=existing.get("note"),
                     token_probe=token_probe,
+                    host_fingerprint=(
+                        existing.get("host_fingerprint")
+                        if host is None and authority_host is None
+                        else _fingerprint_for(host, authority_host)
+                    ),
                 )
                 if existing.get("session_journal_id"):
                     payload["session_journal_id"] = existing["session_journal_id"]
@@ -1494,6 +1636,7 @@ def acquire_lock(
             managed_pgid=managed_pgid,
             pgid=pgid,
             token_probe=token_probe,
+            host_fingerprint=_fingerprint_for(host, eff_authority),
         )
         if session:
             journal = open_session_journal(
@@ -1613,7 +1756,7 @@ def renew_lock(
             token_path.unlink(missing_ok=True)
             raise LockError(_quarantine_error_message(key, quarantine), reason="quarantined")
 
-        check_authority_host(pool_host=pool_host, existing_lock=existing)
+        check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
         _verify_lease_credentials(key, existing, owner=owner, token=eff_tok, generation=eff_gen)
         eff_owner = owner if owner is not None else str(existing.get("owner") or "")
         prev_seq = existing.get("heartbeat_seq")
@@ -1652,6 +1795,7 @@ def renew_lock(
             lease_id=existing.get("lease_id"),
             note=existing.get("note"),
             token_probe=token_probe,
+            host_fingerprint=existing.get("host_fingerprint"),
         )
         if existing.get("session_journal_id"):
             payload["session_journal_id"] = existing["session_journal_id"]
@@ -1962,8 +2106,7 @@ def reconcile_lock(
                 holder_host = stale_holder.get("host")
                 holder_pid = stale_holder.get("pid")
                 if (
-                    isinstance(holder_host, str)
-                    and holder_host == socket.gethostname()
+                    _is_local_holder(stale_holder)
                     and isinstance(holder_pid, int)
                     and not isinstance(holder_pid, bool)
                 ):
@@ -2004,7 +2147,7 @@ def reconcile_lock(
                 "reason": redact_text(reason.strip()),
                 "reconciled_at": _iso_utc(now),
                 "reconciled_at_epoch": now,
-                "host": socket.gethostname(),
+                "host": _local_host_id(),
                 "pid": os.getpid(),
                 "cleared_quarantine_reason": redact_text(cleared_reason) if cleared_reason else None,
                 "stale_holder": _sanitize_lock_record(stale_holder),
@@ -2455,7 +2598,7 @@ def run_under_lock(
                     if _is_active_quarantine(quarantine, now=now):
                         raise LockError(_quarantine_error_message(key, quarantine), reason="quarantined")
                     if existing is not None:
-                        check_authority_host(pool_host=pool_host, existing_lock=existing)
+                        check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
                         retry_wait = True
                     else:
                         new_gen = _next_generation(gen_path, existing)
@@ -2490,6 +2633,7 @@ def run_under_lock(
                             require_credentials=True,
                             generation=new_gen,
                             token_sha256=_token_digest(new_tok),
+                            host_fingerprint=_local_host_fingerprint(),
                         )
                         payload["session_journal_id"] = opened_journal_id
                         _write_json_atomic(meta_path, payload)
@@ -2841,7 +2985,7 @@ def device_guard(
         if _is_active_quarantine(quarantine, now=now):
             raise LockError(_quarantine_error_message(key, quarantine), reason="quarantined")
         if existing is not None:
-            check_authority_host(pool_host=pool_host, existing_lock=existing)
+            check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
             if _record_is_nested_match(key, existing, owner=owner, token=eff_tok, generation=eff_gen):
                 reuse_via_credentials = True
                 existing_snapshot = existing
@@ -2887,7 +3031,7 @@ def device_guard(
                     raise LockError(_quarantine_error_message(key, quarantine), reason="quarantined")
 
                 if existing is not None:
-                    check_authority_host(pool_host=pool_host, existing_lock=existing)
+                    check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
                     if _record_is_nested_match(key, existing, owner=owner, token=eff_tok, generation=eff_gen):
                         existing_snapshot = existing
                         lock_info = _sanitize_lock_record(existing) or existing
@@ -2935,6 +3079,7 @@ def device_guard(
                         token_sha256=_token_digest(new_tok),
                         pgid=os.getpgrp(),
                         authority_host=_local_host_id(),
+                        host_fingerprint=_local_host_fingerprint(),
                     )
                     if open_journal_if_fresh:
                         jrec = open_session_journal(
