@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import inspect
 import json
 import math
@@ -14,26 +15,42 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from .adb import AdbError
-from .handoff import OWNER_HANDOFF_EXIT_CODE, OwnerHandoff
+from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_USB_REPLUG, OwnerHandoff
 from .journal import (
+    CHECKPOINT_COMPLETED,
+    CHECKPOINT_FAILED,
+    CHECKPOINT_INTERRUPTED,
     MAX_STATE_CHECKS,
     WORKFLOW_COMPLETED,
     WORKFLOW_COOLDOWN_TIMEOUT,
+    WORKFLOW_HOST_STALL,
+    WORKFLOW_INTERRUPTED_TRANSPORT,
     WORKFLOW_LEASE_LOST,
     WORKFLOW_STAGE_FAILED,
     WORKFLOW_STAGE_TIMEOUT,
     WORKFLOW_THERMAL_ABORT,
+    StageCheckpoint,
     StateCheck,
+    _canonical_json,
+    _checked_artifacts,
+    _checked_block_position,
+    _checkpoint_refusal,
+    attach_stage_checkpoint,
+    hashed_hardware_id,
+    load_stage_checkpoints,
     record_state_checks,
     record_workflow_verdict,
     require_state_preconditions,
     resolve_device_role,
+    sha256_file,
+    validate_checkpoint_for_resume,
+    write_stage_checkpoint,
 )
 
 DEFAULT_BUSY_PROCESSES = ("llama-bench", "llama-server", "dolphin", "winlator", "egggame")
@@ -1264,12 +1281,17 @@ _MAX_SAMPLING_GAPS = 32
 # Longer than any stage may run, so telemetry never takes an incident bundle (logcat, screenshot).
 _NEVER_STALLS_S = 86400.0
 _CPU_LOAD_ARGV = ("sha256sum", "/dev/zero")
+_TRANSPORT_PROBE_S = 2.0
+# Marks a file that a stage wrote, apart from the artifact names that the caller supplies.
+_OUTPUT_PREFIX = "output:"
 
 _WORKFLOW_EXIT_CODES: dict[str, int] = {
     WORKFLOW_COMPLETED: 0,
     WORKFLOW_THERMAL_ABORT: 4,
     WORKFLOW_COOLDOWN_TIMEOUT: 4,
     WORKFLOW_LEASE_LOST: 4,
+    WORKFLOW_INTERRUPTED_TRANSPORT: 4,
+    WORKFLOW_HOST_STALL: 4,
     WORKFLOW_STAGE_FAILED: 1,
     WORKFLOW_STAGE_TIMEOUT: 1,
 }
@@ -1283,15 +1305,59 @@ class _StageUnsettledError(_StageError):
     """A stage may have left work running on the device."""
 
 
+class _TransportWatch:
+    """Latches a lost device link, so that it is not mistaken for a hot device or a failed stage."""
+
+    def __init__(self, adb: Any) -> None:
+        self._adb = adb
+        self.lost = threading.Event()
+
+    def check(self, cancel: threading.Event) -> None:
+        """Ask adb for the link state after a failed command. A failed command alone proves nothing."""
+        from .exec_cmd import _bounded_run
+
+        if self.lost.is_set() or cancel.is_set():
+            return
+        code, out = _bounded_run([*self._adb._prefix(), "get-state"], _TRANSPORT_PROBE_S, cancel=cancel)
+        if not cancel.is_set() and (code != 0 or out.strip() != "device"):
+            self.lost.set()
+
+
+def _host_clock() -> float:
+    """Return monotonic seconds that also count while the host sleeps, which `time.monotonic` does not."""
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
+class _StallWatch:
+    """Latches a pause of the host loop. While the host was paused, nothing guarded the device."""
+
+    def __init__(self, timeout_s: float) -> None:
+        self.timeout_s = timeout_s
+        self.max_gap_s = 0.0
+        self.detected = False
+        self.restart()
+
+    def restart(self) -> None:
+        self._last = _host_clock()
+
+    def tick(self) -> bool:
+        gap_s = _host_clock() - self._last
+        self.restart()
+        self.max_gap_s = max(self.max_gap_s, gap_s)
+        self.detected = self.detected or gap_s > self.timeout_s
+        return self.detected
+
+
 class _InterruptibleAdb:
     """Shell-only device view for stages and sampling; setting `cancel` kills the running command.
 
     It has no `exec_out` or `screencap`, so nothing that uses it can capture screen content.
     """
 
-    def __init__(self, adb: Any, cancel: threading.Event) -> None:
+    def __init__(self, adb: Any, cancel: threading.Event, transport: _TransportWatch | None = None) -> None:
         self._adb = adb
         self._cancel = cancel
+        self._transport = transport
 
     def redact(self, text: str) -> str:
         return self._adb.redact(text)
@@ -1302,6 +1368,8 @@ class _InterruptibleAdb:
         if self._cancel.is_set():
             raise AdbError("device command was interrupted")
         code, out = _bounded_run([*self._adb._prefix(), "shell", *args], timeout, cancel=self._cancel)
+        if code != 0 and self._transport is not None:
+            self._transport.check(self._cancel)
         if code is None:
             raise AdbError("device command was interrupted or timed out")
         if code:
@@ -1529,6 +1597,12 @@ class ThermalWorkflowSpec:
         }
 
 
+def workflow_protocol_digest(spec: ThermalWorkflowSpec, *, device: str, hardware_id: str = "") -> str:
+    """Return the SHA-256 of every limit, check, and stage, and of the device that they apply to."""
+    protocol = {"schema": THERMAL_WORKFLOW_SCHEMA, "spec": asdict(spec), "device": device, "hardware_id": hardware_id}
+    return hashlib.sha256(_canonical_json(protocol).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ThermalBreach:
     """Why the guard tripped, and the monotonic time from which abort latency is counted."""
@@ -1675,10 +1749,22 @@ class _WorkflowRun:
     abort: dict[str, Any] | None = None
     stages: list[dict[str, Any]] = field(default_factory=list)
     cooldown_waited_ms: float = 0.0
+    transport: _TransportWatch | None = None  # only when the caller checkpoints or reconnects
+    stall: _StallWatch | None = None  # only with `host_stall_timeout_s`
+    handoff: OwnerHandoff | None = None
+    interruptions: list[dict[str, Any]] = field(default_factory=list)
+    completed: list[int] = field(default_factory=list)
+    revalidated: bool = False
 
     def halt_verdict(self) -> str | None:
+        """Return why the run must stop now, or None. Each call from the host loop is one stall-watch tick."""
+        stalled = self.stall is not None and self.stall.tick()
         if self.lease_lost.is_set():
             return WORKFLOW_LEASE_LOST
+        if stalled:
+            return WORKFLOW_HOST_STALL
+        if self.transport is not None and self.transport.lost.is_set():
+            return WORKFLOW_INTERRUPTED_TRANSPORT
         return WORKFLOW_THERMAL_ABORT if self.guard.breach() is not None else None
 
     def halt(self, verdict: str) -> None:
@@ -1695,6 +1781,8 @@ class _WorkflowRun:
 
 def _wait_for_start(run: _WorkflowRun, timeout_s: float) -> bool:
     started = time.monotonic()
+    if run.stall is not None:
+        run.stall.restart()  # preflight and the caller's hooks may take their time
     try:
         while not run.guard.try_start():
             if verdict := run.halt_verdict():
@@ -1707,13 +1795,14 @@ def _wait_for_start(run: _WorkflowRun, timeout_s: float) -> bool:
             time.sleep(_WORKFLOW_POLL_S)
         return True
     finally:
-        run.cooldown_waited_ms = round((time.monotonic() - started) * 1000.0, 3)
+        run.cooldown_waited_ms = round(run.cooldown_waited_ms + (time.monotonic() - started) * 1000.0, 3)
 
 
 def _run_workflow_stage(run: _WorkflowRun, adb: Any, stage: WorkflowStage, out_dir: Path | None) -> dict[str, Any]:
     """Run one stage in a worker thread; interrupt it on a breach, a lost lease, or its deadline."""
     cancel = threading.Event()
-    context = _StageContext(_InterruptibleAdb(adb, cancel), adb, cancel, float(stage.duration_s or 0.0), out_dir)
+    stage_adb = _InterruptibleAdb(adb, cancel, run.transport)
+    context = _StageContext(stage_adb, adb, cancel, float(stage.duration_s or 0.0), out_dir)
     outcome: dict[str, Any] = {}
     done = threading.Event()
 
@@ -1722,6 +1811,10 @@ def _run_workflow_stage(run: _WorkflowRun, adb: Any, stage: WorkflowStage, out_d
             outcome["output"] = WORKFLOW_OPERATIONS[stage.op].run(context)
         except _StageUnsettledError as exc:
             outcome.update(error=str(exc), unsettled=True)
+        except OwnerHandoff as exc:
+            outcome.update(error=str(exc), handoff=exc)
+            if exc.code == WAIT_USB_REPLUG and run.transport is not None:
+                run.transport.lost.set()
         except Exception as exc:
             outcome["error"] = str(exc) or type(exc).__name__
         finally:
@@ -1740,12 +1833,17 @@ def _run_workflow_stage(run: _WorkflowRun, adb: Any, stage: WorkflowStage, out_d
     finally:
         cancel.set()
         run.settled = done.wait(_STAGE_STOP_LIMIT_S) and not outcome.get("unsettled")
+        if interrupted_by is not None and run.stall is not None:
+            run.stall.restart()  # waiting for the stage to stop is not a stall
 
     record: dict[str, Any] = {"elapsed_ms": round((time.monotonic() - started) * 1000.0, 3)}
     # A breach or lost lease outranks how the stage itself ended.
     verdict = run.halt_verdict() or interrupted_by
     if verdict is None and "output" not in outcome:
-        verdict = WORKFLOW_STAGE_FAILED
+        if run.transport is not None:
+            run.transport.check(threading.Event())
+        verdict = run.halt_verdict() or WORKFLOW_STAGE_FAILED
+    run.handoff = outcome.get("handoff")
     if interrupted_by is not None:
         record["status"] = "timed_out" if interrupted_by == WORKFLOW_STAGE_TIMEOUT else "aborted"
     elif "output" in outcome:
@@ -1782,6 +1880,63 @@ def _authorize_workflow(adb: Any, key: str, spec: ThermalWorkflowSpec, pool_conf
     return role
 
 
+def _stage_id(index: int) -> str:
+    return f"stage-{index:02d}"
+
+
+def _stage_output_dir(out_dir: Path, index: int) -> Path:
+    """Return an unused directory for one attempt, so an earlier attempt's timeline is never appended to."""
+    path = out_dir / _stage_id(index)
+    attempt = 1
+    while path.exists():
+        attempt += 1
+        path = out_dir / f"{_stage_id(index)}-attempt-{attempt}"
+    return path
+
+
+def _hash_outputs(out_dir: Path, stage_dir: Path | None) -> dict[str, str]:
+    if stage_dir is None or not stage_dir.is_dir():
+        return {}
+    files = [path for path in sorted(stage_dir.rglob("*")) if path.is_file() and not path.is_symlink()]
+    return {f"{_OUTPUT_PREFIX}{path.relative_to(out_dir).as_posix()}": sha256_file(path) for path in files}
+
+
+def _load_resume_point(
+    path: str | Path,
+    spec: ThermalWorkflowSpec,
+    *,
+    protocol_digest: str,
+    artifacts: Mapping[str, str],
+    block_position: Any,
+    out_dir: str | Path | None,
+) -> list[StageCheckpoint]:
+    """Return the checkpoints of this exact run, or `[]` for a new one. Raises when any of them is unusable."""
+    checkpoints = load_stage_checkpoints(path)
+    for index, checkpoint in enumerate(checkpoints, 1):
+        recorded = checkpoint.artifact_sha256
+        outputs = {
+            name: digest
+            for name, digest in (recorded.items() if isinstance(recorded, Mapping) else ())
+            if name.startswith(_OUTPUT_PREFIX)
+        }
+        paths = {name: Path(name.removeprefix(_OUTPUT_PREFIX)) for name in outputs}
+        if any(relative.is_absolute() or ".." in relative.parts for relative in paths.values()):
+            raise _checkpoint_refusal("checkpoint_corrupt", "a stage checkpoint names an output outside out_dir")
+        completed = validate_checkpoint_for_resume(
+            checkpoint,
+            protocol_digest=protocol_digest,
+            stage_id=_stage_id(index),
+            stage_index=index,
+            artifact_sha256={**artifacts, **outputs},
+            block_position=block_position,
+            artifact_paths={name: Path(out_dir or "") / relative for name, relative in paths.items()},
+        )
+        # Stages run in order, so only the last one can be unfinished.
+        if index > len(spec.stages) or (not completed and index < len(checkpoints)):
+            raise _checkpoint_refusal("checkpoint_corrupt", "stage checkpoints do not follow the stage order")
+    return checkpoints
+
+
 def run_thermal_workflow(
     adb: Any,
     spec: ThermalWorkflowSpec,
@@ -1790,12 +1945,31 @@ def run_thermal_workflow(
     lock_dir: str | Path | None = None,
     pool_config: Any = None,
     out_dir: str | Path | None = None,
+    checkpoint_path: str | Path | None = None,
+    artifact_digests: Mapping[str, str] | None = None,
+    block_position: Mapping[str, Any] | None = None,
+    reconnect_fn: Callable[[], bool] | None = None,
+    revalidate_fn: Callable[[], bool] | None = None,
+    max_reconnect_attempts: int = 0,
+    host_stall_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Run the stages under one lease held from preflight until the post-checks have been proven.
 
     The run takes its own lease and refuses a device that is already leased. A refused preflight raises
     `LockError` or `OwnerHandoff` after giving the lease back. Every later outcome returns a result with a
     `verdict`; when cleanup cannot be proven, the exit code is 20, and the journal and lease are kept.
+
+    With `checkpoint_path`, each completed stage is saved, and a later call with the same path skips it. The
+    call is refused with `LockError` (exit 3) if the spec, device, `artifact_digests`, `block_position`, or a
+    stage's output files changed. `revalidate_fn` must return True before any stage is skipped.
+
+    When the device link drops, the stage stops. Up to `max_reconnect_attempts` calls of `reconnect_fn` may
+    restore the link; then the pre-checks and `revalidate_fn` must pass and the start gate must open again
+    before the stage is repeated. Otherwise the verdict is `interrupted_transport`. A hook passes only by
+    returning True.
+
+    `host_stall_timeout_s` stops the run with `host_stall` when the host loop, including checkpoint writes but
+    not the hooks, pauses for longer than that. Set it well above the normal scheduling delay.
     """
     from .exec_cmd import _signals_as_interrupt
     from .lock import LockError, acquire_lock, device_lock_key, release_lock, renew_lock
@@ -1806,8 +1980,39 @@ def run_thermal_workflow(
         raise LockError("workflow owner must be non-empty", reason="invalid_owner", retryable=False, exit_code=2)
     if out_dir is None and any(WORKFLOW_OPERATIONS[stage.op].writes_output for stage in spec.stages):
         raise ValueError("out_dir is required when a stage writes a timeline")
+    for name, hook in (("reconnect_fn", reconnect_fn), ("revalidate_fn", revalidate_fn)):
+        if hook is not None and not callable(hook):
+            raise ValueError(f"{name} must be callable")
+    _spec_number(max_reconnect_attempts, "max_reconnect_attempts", allow_zero=True, integer=True)
+    if max_reconnect_attempts and reconnect_fn is None:
+        raise ValueError("max_reconnect_attempts needs reconnect_fn")
+    if host_stall_timeout_s is not None:
+        _spec_number(host_stall_timeout_s, "host_stall_timeout_s")
+    if artifact_digests is not None and not isinstance(artifact_digests, Mapping):
+        raise ValueError("artifact_digests must map names to SHA-256 digests")
+    artifacts = dict(_checked_artifacts(artifact_digests) or {})
+    if any(name.startswith(_OUTPUT_PREFIX) for name in artifacts):
+        raise ValueError(f"artifact names must not start with {_OUTPUT_PREFIX!r}")
+    if block_position is not None and not isinstance(block_position, Mapping):
+        raise ValueError("block_position must be an object")
+    position = _checked_block_position(block_position)
     key = device_lock_key(adb)
     role = _authorize_workflow(adb, key, spec, pool_config)
+    protocol_digest = workflow_protocol_digest(spec, device=key, hardware_id=hashed_hardware_id(adb))
+
+    def _resume_point() -> list[StageCheckpoint]:
+        if checkpoint_path is None:
+            return []
+        return _load_resume_point(
+            checkpoint_path,
+            spec,
+            protocol_digest=protocol_digest,
+            artifacts=artifacts,
+            block_position=position,
+            out_dir=out_dir,
+        )
+
+    _resume_point()  # refuse an unusable checkpoint before the lease and before anything reaches the device
 
     # A unique owner means an existing lease is always refused, never silently joined and then released.
     lease_owner = f"{owner.strip()}:thermal-{secrets.token_hex(4)}"
@@ -1843,14 +2048,15 @@ def run_thermal_workflow(
                 continue  # transient host I/O; the next tick retries well inside the TTL
 
     def _sample(stop: threading.Event) -> None:
-        sensor_adb = _InterruptibleAdb(adb, stop)
+        guard = run.guard  # a reconnect starts a new guard and a new sampler
+        sensor_adb = _InterruptibleAdb(adb, stop, run.transport)
         while not stop.is_set():
             started = time.monotonic()
             temp_c = read_workflow_sensor(sensor_adb, spec.sensor, timeout=spec.max_sample_age_ms / 1000.0)
             if stop.is_set():
                 return
-            run.guard.record(temp_c, started_at=started)
-            if run.guard.breach() is not None:
+            guard.record(temp_c, started_at=started)
+            if guard.breach() is not None:
                 return
             stop.wait(max(0.0, started + spec.sample_interval_ms / 1000.0 - time.monotonic()))
 
@@ -1860,10 +2066,110 @@ def run_thermal_workflow(
             key, adb=adb, is_safe_inactive=None if run.settled else lambda: False, **credentials
         )
 
+    def _start_sampling() -> None:
+        """Start a fresh guard and sampler, and wait for the start gate."""
+        nonlocal sampler
+        run.guard = ThermalGuard(spec)
+        sampler = _StoppableThread(_sample, "phonelab-workflow-sensor")
+        sampler.start()
+        _wait_for_start(run, float(spec.cooldown_timeout_s))
+
+    def _passes(hook: Callable[[], Any]) -> bool:
+        try:
+            return hook() is True
+        except OwnerHandoff as exc:
+            run.handoff = exc
+            return False
+        except Exception:
+            return False
+
+    def _revalidate() -> bool:
+        if revalidate_fn is not None:
+            run.revalidated = _passes(revalidate_fn)
+        return revalidate_fn is None or run.revalidated
+
+    def _pre_checks_hold() -> bool:
+        require_state_preconditions(key, spec.pre_checks, adb=adb)
+        return True
+
+    def _reconnect() -> bool:
+        """Restore a lost link within the attempt limit. Returns True when stages may run again."""
+        # An unsettled stage may still be running on the device, so nothing may start next to it.
+        while (
+            run.verdict == WORKFLOW_INTERRUPTED_TRANSPORT
+            and run.settled
+            and not lease_lost.is_set()
+            and len(run.interruptions) < max_reconnect_attempts
+        ):
+            sampler.stop()
+            run.handoff = None
+            attempt = {
+                "attempt": len(run.interruptions) + 1,
+                "outcome": "not_reconnected",
+                "sampling": run.guard.summary(),
+            }
+            run.interruptions.append(attempt)
+            if not _passes(reconnect_fn):  # type: ignore[arg-type]
+                if run.handoff is not None:
+                    break
+                continue
+            attempt["outcome"] = "not_revalidated"
+            if not (_passes(_pre_checks_hold) and _revalidate()):
+                break
+            attempt["outcome"] = "reconnected"
+            run.transport.lost.clear()  # type: ignore[union-attr]
+            run.verdict = WORKFLOW_COMPLETED
+            _start_sampling()
+        return run.verdict == WORKFLOW_COMPLETED
+
+    def _save_checkpoint(checkpoint: StageCheckpoint) -> bool:
+        """Save to the journal first: that proves the lease, and only its holder may write the file."""
+        try:
+            attach_stage_checkpoint(key, checkpoint, journal_id=journal_id, **credentials)
+        except LockError:
+            lease_lost.set()
+            run.halt(WORKFLOW_LEASE_LOST)
+            return False
+        write_stage_checkpoint(checkpoint_path, checkpoint)  # type: ignore[arg-type]
+        return True
+
+    def _finish_stage(index: int, stage_dir: Path | None) -> None:
+        """Note how a stage ended. It counts as completed only if nothing halted the run meanwhile."""
+        completed = run.verdict == WORKFLOW_COMPLETED
+        if checkpoint_path is not None and not lease_lost.is_set():
+            reason = f"owner_handoff:{run.handoff.code}" if run.handoff is not None else run.verdict
+            failed = run.handoff is None and run.verdict in (WORKFLOW_STAGE_FAILED, WORKFLOW_STAGE_TIMEOUT)
+            now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            outputs = _hash_outputs(Path(out_dir), stage_dir) if completed and out_dir is not None else {}
+            completed &= _save_checkpoint(
+                StageCheckpoint(
+                    run_id=run_id,
+                    stage_id=_stage_id(index),
+                    stage_index=index,
+                    status=CHECKPOINT_COMPLETED
+                    if completed
+                    else (CHECKPOINT_FAILED if failed else CHECKPOINT_INTERRUPTED),
+                    protocol_digest=protocol_digest,
+                    artifact_sha256={**artifacts, **outputs},
+                    block_position=position,
+                    completed_at_utc=now if completed else None,
+                    interruption_reason=None if completed else reason,
+                    revalidated=run.revalidated,
+                )
+            )
+        if completed:
+            run.completed.append(index)
+
     heartbeat = _StoppableThread(_heartbeat, "phonelab-workflow-lease")
     sampler = _StoppableThread(_sample, "phonelab-workflow-sensor")
-    # Replaced after preflight, so that slow state checks do not age the first sample.
+    # The guard is replaced after preflight, so that slow state checks do not age the first sample.
     run = _WorkflowRun(ThermalGuard(spec), lease_lost)
+    if checkpoint_path is not None or max_reconnect_attempts or revalidate_fn is not None:
+        run.transport = _TransportWatch(adb)
+    if host_stall_timeout_s is not None:
+        run.stall = _StallWatch(float(host_stall_timeout_s))
+    run_id = f"tw-{secrets.token_hex(6)}"
+    reused: dict[int, StageCheckpoint] = {}
     heartbeat.start()
     try:
         with _signals_as_interrupt():
@@ -1880,18 +2186,47 @@ def run_thermal_workflow(
                         journal_id=journal_id,
                         **credentials,
                     )
-                run.guard = ThermalGuard(spec)
-                sampler.start()
-                started_ok = _wait_for_start(run, float(spec.cooldown_timeout_s))
+                # Read again now that the lease keeps every other run of this device out.
+                saved = _resume_point()
+                if saved:
+                    run_id = saved[0].run_id
+                done_before = {c.stage_index: c for c in saved if c.status == CHECKPOINT_COMPLETED}
+                run.completed.extend(done_before)
+                if done_before and not _revalidate():
+                    run.halt(WORKFLOW_INTERRUPTED_TRANSPORT)
+                else:
+                    reused = done_before
+                    for index, checkpoint in reused.items():
+                        if run.verdict == WORKFLOW_COMPLETED:
+                            revalidated = checkpoint.revalidated or run.revalidated
+                            _save_checkpoint(replace(checkpoint, revalidated=revalidated))
+                    if len(reused) < len(spec.stages) and run.verdict == WORKFLOW_COMPLETED:
+                        _start_sampling()
+                        _reconnect()
                 for index, stage in enumerate(spec.stages, 1):
                     base = {"index": index, "op": stage.op}
-                    if started_ok and run.verdict == WORKFLOW_COMPLETED and (halted := run.halt_verdict()):
-                        run.halt(halted)
-                    if not started_ok or run.verdict != WORKFLOW_COMPLETED:
+                    if index in reused:
+                        finished_at = reused[index].completed_at_utc
+                        run.stages.append({**base, "status": "checkpointed", "completed_at_utc": finished_at})
+                        continue
+                    record: dict[str, Any] | None = None
+                    stage_dir: Path | None = None
+                    while run.verdict == WORKFLOW_COMPLETED:
+                        if halted := run.halt_verdict():
+                            run.halt(halted)
+                        else:
+                            if out_dir is not None:
+                                stage_dir = Path(out_dir) / _stage_id(index)
+                                if run.transport is not None:
+                                    stage_dir = _stage_output_dir(Path(out_dir), index)
+                            record = _run_workflow_stage(run, adb, stage, stage_dir)
+                        if run.verdict == WORKFLOW_COMPLETED or not _reconnect():
+                            break
+                    if record is None:
                         run.stages.append({**base, "status": "skipped"})
                         continue
-                    stage_dir = Path(out_dir) / f"stage-{index:02d}" if out_dir is not None else None
-                    run.stages.append({**base, **_run_workflow_stage(run, adb, stage, stage_dir)})
+                    run.stages.append({**base, **record})
+                    _finish_stage(index, stage_dir)
                 sampler.stop()
                 if not lease_lost.is_set():
                     record_workflow_verdict(key, run.verdict, journal_id=journal_id, **credentials)
@@ -1926,6 +2261,8 @@ def run_thermal_workflow(
         heartbeat.stop()
 
     exit_code = _WORKFLOW_EXIT_CODES[run.verdict]
+    if handoff is None and run.handoff is not None:
+        handoff = run.handoff.to_payload(command="thermal-workflow")
     if handoff is not None:
         exit_code = OWNER_HANDOFF_EXIT_CODE
     elif teardown == "failed" and exit_code == 0:
@@ -1936,6 +2273,8 @@ def run_thermal_workflow(
             "ok": exit_code == 0,
             "exit_code": exit_code,
             "verdict": run.verdict,
+            "status": run.verdict,
+            "run_id": run_id,
             "device": key,
             "role": role,
             "limits": spec.limits(),
@@ -1943,6 +2282,14 @@ def run_thermal_workflow(
             "abort": run.abort,
             "cooldown_waited_ms": run.cooldown_waited_ms,
             "stages": run.stages,
+            "resumed_from_checkpoint": bool(reused),
+            "skipped_stages": sorted(reused),
+            "completed_stages": sorted(run.completed),
+            "interruptions": run.interruptions,
+            "host_stall_detected": run.stall is not None and run.stall.detected,
+            "host_stall": None
+            if run.stall is None
+            else {"timeout_s": run.stall.timeout_s, "max_gap_ms": round(run.stall.max_gap_s * 1000.0, 3)},
             "pre_checks": pre_checks,
             "post_checks": post_checks,
             "teardown": teardown,

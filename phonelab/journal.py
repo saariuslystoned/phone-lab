@@ -16,15 +16,20 @@ Design invariants:
 - State checks observe a closed non-root allowlist and never write to the device. Raw baselines stay in
   the journal; results carry only a redacted status, and a required check that is not `restored`
   retains the journal and hands off to the owner (exit 20).
+- Stage checkpoints are private host files that outlive a lease. A resume reuses one only when the protocol,
+  the artifacts, and the block position all still match; anything unreadable or altered is refused.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import secrets
+import stat
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -254,6 +259,8 @@ WORKFLOW_COOLDOWN_TIMEOUT = "cooldown_timeout"
 WORKFLOW_STAGE_FAILED = "stage_failed"
 WORKFLOW_STAGE_TIMEOUT = "stage_timeout"
 WORKFLOW_LEASE_LOST = "lease_lost"
+WORKFLOW_INTERRUPTED_TRANSPORT = "interrupted_transport"
+WORKFLOW_HOST_STALL = "host_stall"
 VALID_WORKFLOW_VERDICTS: tuple[str, ...] = (
     WORKFLOW_COMPLETED,
     WORKFLOW_THERMAL_ABORT,
@@ -261,7 +268,20 @@ VALID_WORKFLOW_VERDICTS: tuple[str, ...] = (
     WORKFLOW_STAGE_FAILED,
     WORKFLOW_STAGE_TIMEOUT,
     WORKFLOW_LEASE_LOST,
+    WORKFLOW_INTERRUPTED_TRANSPORT,
+    WORKFLOW_HOST_STALL,
 )
+
+STAGE_CHECKPOINT_SCHEMA = "phonelab.stage-checkpoint.v1"
+STAGE_CHECKPOINT_FILE_SCHEMA = "phonelab.stage-checkpoint-file.v1"
+CHECKPOINT_COMPLETED = "completed"
+CHECKPOINT_INTERRUPTED = "interrupted"
+CHECKPOINT_FAILED = "failed"
+VALID_CHECKPOINT_STATUSES: tuple[str, ...] = (CHECKPOINT_COMPLETED, CHECKPOINT_INTERRUPTED, CHECKPOINT_FAILED)
+_MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
+_MAX_CHECKPOINT_TEXT = 256
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_CHECKPOINT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 _CHECK_ID_RE = re.compile(r"sc-[1-9][0-9]{0,2}")
 _KEYGUARD_SHOWING_RE = re.compile(r"^\s*showing=(true|false)\b", re.M)
@@ -360,6 +380,253 @@ class StateResult:
             "required": self.required,
             "status": self.status,
         }
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _is_utc_timestamp(value: Any) -> bool:
+    try:
+        return datetime.fromisoformat(value).utcoffset() == timedelta(0)
+    except (TypeError, ValueError):
+        return False
+
+
+@dataclass(frozen=True)
+class StageCheckpoint:
+    """Durable outcome of one workflow stage. Error messages never repeat the rejected input.
+
+    `artifact_sha256` is one digest or a name-to-digest map. `block_position` is any JSON value that places
+    the stage in a benchmark plan, such as an ABBA/BAAB block and slot.
+    """
+
+    run_id: str
+    stage_id: str
+    stage_index: int
+    status: str
+    protocol_digest: str
+    artifact_sha256: Mapping[str, str] | str | None = None
+    block_position: Any = None
+    completed_at_utc: str | None = None
+    interruption_reason: str | None = None
+    revalidated: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("run_id", "stage_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not _CHECKPOINT_NAME_RE.fullmatch(value):
+                raise ValueError(f"checkpoint {name} is malformed")
+        if type(self.stage_index) is not int or self.stage_index < 1:
+            raise ValueError("checkpoint stage_index must be a positive integer")
+        if self.status not in VALID_CHECKPOINT_STATUSES:
+            raise ValueError(f"checkpoint status must be one of {VALID_CHECKPOINT_STATUSES}")
+        if not isinstance(self.protocol_digest, str) or not _SHA256_RE.fullmatch(self.protocol_digest):
+            raise ValueError("checkpoint protocol_digest must be a lowercase SHA-256")
+        object.__setattr__(self, "artifact_sha256", _checked_artifacts(self.artifact_sha256))
+        object.__setattr__(self, "block_position", _checked_block_position(self.block_position))
+        if self.status == CHECKPOINT_COMPLETED:
+            if not _is_utc_timestamp(self.completed_at_utc) or self.interruption_reason is not None:
+                raise ValueError("a completed checkpoint needs completed_at_utc in UTC and no interruption_reason")
+        elif self.completed_at_utc is not None:
+            raise ValueError("only a completed checkpoint has completed_at_utc")
+        reason = self.interruption_reason
+        if reason is not None and (not isinstance(reason, str) or len(reason) > _MAX_CHECKPOINT_TEXT):
+            raise ValueError(f"checkpoint interruption_reason must be text of at most {_MAX_CHECKPOINT_TEXT} characters")
+        if not isinstance(self.revalidated, bool):
+            raise ValueError("checkpoint 'revalidated' must be a boolean")
+
+    @classmethod
+    def from_record(cls, record: Any) -> StageCheckpoint:
+        fields = set(cls.__dataclass_fields__)
+        if not isinstance(record, Mapping) or set(record) != fields | {"schema"}:
+            raise ValueError(f"checkpoint must have exactly the fields {sorted(fields | {'schema'})}")
+        if record["schema"] != STAGE_CHECKPOINT_SCHEMA:
+            raise ValueError(f"checkpoint schema must be {STAGE_CHECKPOINT_SCHEMA}")
+        return cls(**{name: record[name] for name in fields})
+
+    def to_record(self) -> dict[str, Any]:
+        return {"schema": STAGE_CHECKPOINT_SCHEMA, **{name: getattr(self, name) for name in self.__dataclass_fields__}}
+
+
+def _checked_artifacts(value: Any) -> dict[str, str] | str | None:
+    """Return a copy of an artifact digest or digest map, or raise `ValueError`."""
+    if value is None:
+        return None
+    digests = value if isinstance(value, Mapping) else {"artifact": value}
+    for name, digest in digests.items():
+        if not isinstance(name, str) or not name or len(name) > _MAX_CHECKPOINT_TEXT:
+            raise ValueError("artifact names must be short non-empty text")
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise ValueError("artifact digests must be lowercase SHA-256")
+    return dict(value) if isinstance(value, Mapping) else value
+
+
+def _checked_block_position(value: Any) -> Any:
+    """Return the JSON form of a block position (tuples become lists), or raise `ValueError`."""
+    try:
+        text = _canonical_json(dict(value) if isinstance(value, Mapping) else value)
+    except (TypeError, ValueError):
+        raise ValueError("block_position must be a JSON value") from None
+    if len(text) > _MAX_CHECKPOINT_TEXT:
+        raise ValueError("block_position is too long")
+    return json.loads(text)
+
+
+def _checkpoint_refusal(reason: str, message: str) -> Any:
+    from .lock import LockError
+
+    return LockError(
+        message,
+        reason=reason,
+        retryable=False,
+        next_action="inspect the checkpoint, or choose a new checkpoint path to run every stage again",
+        exit_code=3,
+    )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def load_stage_checkpoints(path: str | Path) -> list[StageCheckpoint]:
+    """Return every checkpoint in `path` in stage order, or `[]` when the file does not exist.
+
+    Raises `LockError(reason="checkpoint_corrupt")` for a file that is a link, not private, or not exactly
+    what `write_stage_checkpoint` wrote. The stored checksum finds damage and edits; it is not a signature.
+    """
+    try:
+        fd = os.open(Path(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise _checkpoint_refusal("checkpoint_corrupt", "stage checkpoint file could not be opened") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("not a private file of this user")
+            raw = fh.read(_MAX_CHECKPOINT_BYTES + 1)
+        if len(raw) > _MAX_CHECKPOINT_BYTES:
+            raise ValueError("too large")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        if not isinstance(data, dict) or set(data) != {"schema", "checkpoints", "checkpoints_sha256"}:
+            raise ValueError("unexpected fields")
+        if data["schema"] != STAGE_CHECKPOINT_FILE_SCHEMA or not isinstance(data["checkpoints"], list):
+            raise ValueError("unexpected schema")
+        if data["checkpoints_sha256"] != hashlib.sha256(_canonical_json(data["checkpoints"]).encode()).hexdigest():
+            raise ValueError("checksum mismatch")
+        checkpoints = [StageCheckpoint.from_record(record) for record in data["checkpoints"]]
+        if not checkpoints or [c.stage_index for c in checkpoints] != sorted({c.stage_index for c in checkpoints}):
+            raise ValueError("stages are missing, repeated, or out of order")
+        if len({(c.run_id, c.protocol_digest) for c in checkpoints}) != 1:
+            raise ValueError("mixed runs")
+    except (OSError, ValueError, RecursionError) as exc:
+        detail = "not valid JSON" if isinstance(exc, (json.JSONDecodeError, UnicodeError)) else str(exc)
+        raise _checkpoint_refusal("checkpoint_corrupt", f"stage checkpoint file is not usable: {detail}") from None
+    return checkpoints
+
+
+def load_stage_checkpoint(path: str | Path, *, stage_index: int | None = None) -> StageCheckpoint | None:
+    """Return the checkpoint for `stage_index`, or the latest one. `None` means that there is none."""
+    found = [c for c in load_stage_checkpoints(path) if stage_index in (None, c.stage_index)]
+    return found[-1] if found else None
+
+
+def write_stage_checkpoint(path: str | Path, checkpoint: StageCheckpoint) -> Path:
+    """Atomically add or replace one stage's checkpoint (`0o600`) and keep every other stage.
+
+    Refuses to add to a file from another run or protocol. The caller must be the only writer; a workflow
+    run holds the device lease while it writes.
+    """
+    from .lock import _write_json_atomic
+
+    target = Path(path)
+    kept = [c for c in load_stage_checkpoints(target) if c.stage_index != checkpoint.stage_index]
+    if any((c.run_id, c.protocol_digest) != (checkpoint.run_id, checkpoint.protocol_digest) for c in kept):
+        raise _checkpoint_refusal("checkpoint_mismatch", "stage checkpoint file belongs to another run")
+    records = [c.to_record() for c in sorted([*kept, checkpoint], key=lambda c: c.stage_index)]
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_json_atomic(
+        target,
+        {
+            "schema": STAGE_CHECKPOINT_FILE_SCHEMA,
+            "checkpoints": records,
+            "checkpoints_sha256": hashlib.sha256(_canonical_json(records).encode()).hexdigest(),
+        },
+    )
+    # The rename itself must survive a host crash, or a finished stage would run twice.
+    dir_fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return target
+
+
+def sha256_file(path: str | Path) -> str:
+    """Return the SHA-256 of a regular file, without following a link."""
+    fd = os.open(Path(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError("not a regular file")
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def validate_checkpoint_for_resume(
+    checkpoint: StageCheckpoint | Mapping[str, Any],
+    *,
+    protocol_digest: str,
+    stage_id: str | None = None,
+    stage_index: int | None = None,
+    artifact_sha256: Mapping[str, str] | str | None = None,
+    block_position: Any = None,
+    artifact_paths: Mapping[str, str | Path] | None = None,
+) -> bool:
+    """Return True when the stage may be skipped, or False when it never completed and must run.
+
+    Raises `LockError` (`checkpoint_corrupt` or `checkpoint_mismatch`) when the checkpoint is malformed or was
+    made under another protocol, stage, artifact set, or block position. `artifact_paths` maps recorded
+    artifact names to files (for a single unnamed digest, one entry of any name); each must match on disk.
+    """
+    try:
+        if not isinstance(checkpoint, StageCheckpoint):
+            checkpoint = StageCheckpoint.from_record(checkpoint)
+    except ValueError as exc:
+        raise _checkpoint_refusal("checkpoint_corrupt", f"stage checkpoint is malformed: {exc}") from None
+    recorded = checkpoint.artifact_sha256
+    wanted = {
+        "protocol": (checkpoint.protocol_digest, protocol_digest),
+        "stage id": (checkpoint.stage_id, stage_id if stage_id is not None else checkpoint.stage_id),
+        "stage index": (checkpoint.stage_index, stage_index if stage_index is not None else checkpoint.stage_index),
+        # "No artifacts" has two spellings, which mean the same.
+        "artifacts": (recorded or None, _checked_artifacts(artifact_sha256) or None),
+        "block position": (
+            _canonical_json(checkpoint.block_position),
+            _canonical_json(_checked_block_position(block_position)),
+        ),
+    }
+    for what, (found, expected) in wanted.items():
+        if found != expected:
+            raise _checkpoint_refusal("checkpoint_mismatch", f"stage checkpoint was made with another {what}")
+    if checkpoint.status != CHECKPOINT_COMPLETED:
+        return False
+    if artifact_paths and isinstance(recorded, str) and len(artifact_paths) == 1:
+        recorded = dict.fromkeys(artifact_paths, recorded)
+    for name, path in (artifact_paths or {}).items():
+        expected_digest = recorded.get(name) if isinstance(recorded, Mapping) else None
+        try:
+            matches = expected_digest is not None and sha256_file(path) == expected_digest
+        except OSError:
+            matches = False
+        if not matches:
+            raise _checkpoint_refusal(
+                "checkpoint_mismatch", "an artifact of a completed stage is missing or differs from its checkpoint"
+            )
+    return True
 
 
 def journal_path_for(lock_dir: Path, device: str) -> Path:
@@ -538,15 +805,18 @@ def _read_boot_id(adb: Any) -> str:
     return (raw or "").strip().splitlines()[0].strip() if (raw or "").strip() else ""
 
 
+def hashed_hardware_id(adb: Any) -> str:
+    """Return the short hash that tells two devices of one model apart, without contacting the device."""
+    hw_id = str(getattr(adb, "hardware_id", "") or "").strip()
+    serial = str(getattr(adb, "serial", "") or "").strip()
+    return hw_id or (hashlib.sha256(serial.encode("utf-8")).hexdigest()[:8] if serial else "")
+
+
 def read_device_identity(adb: Any, *, device_key: str) -> dict[str, str]:
     """Read a sanitized device identity snapshot (never exposes raw serials)."""
     if adb is None:
         return {"device_key": device_key, "hardware_id": "", "boot_id": "", "model": ""}
-    hw_id = str(getattr(adb, "hardware_id", "") or "").strip()
-    if not hw_id:
-        serial = str(getattr(adb, "serial", "") or "").strip()
-        if serial:
-            hw_id = hashlib.sha256(serial.encode("utf-8")).hexdigest()[:8]
+    hw_id = hashed_hardware_id(adb)
     model = redact_text(str(getattr(adb, "model", "") or "").strip())
     boot_id = _read_boot_id(adb)
     return {
@@ -802,6 +1072,7 @@ def open_session_journal(
     """Durably open a new `0o600` session journal bound to `generation`."""
     from .lock import (
         _ensure_lock_dir,
+        _fingerprint_for,
         _iso_utc,
         _local_host_id,
         _sanitize_key,
@@ -866,6 +1137,9 @@ def open_session_journal(
         "owned_processes": [],
         "owned_files": [],
     }
+    # Lets this host finish its own journal after a hostname change; see `_record_authority_matches`.
+    if (fingerprint := _fingerprint_for(authority_host)) is not None:
+        record["host_fingerprint"] = fingerprint
     target = (
         child_journal_path_for(resolved, key, jid)
         if mode == "child"
@@ -1546,6 +1820,45 @@ def record_workflow_verdict(
         _write_json_atomic(jpath, jdata)
 
 
+def attach_stage_checkpoint(
+    device: str,
+    checkpoint: StageCheckpoint,
+    *,
+    owner: str,
+    token: str,
+    generation: int,
+    journal_id: str,
+    lock_dir: str | Path | None = None,
+) -> None:
+    """Add or replace one stage's checkpoint in an open session journal, so a retained journal shows progress."""
+    from .lock import _ensure_lock_dir, _mutex, _paths_for, _read_json_nofollow, _sanitize_key
+    from .lock import _write_json_atomic, resolve_lock_dir
+
+    key = _sanitize_key(device)
+    resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
+    meta_path, mutex_path, _exec_path, _q_path = _paths_for(resolved, key)
+    with _mutex(mutex_path):
+        _validate_lease_for_journal(
+            key, _read_json_nofollow(meta_path), owner=owner, token=token, generation=generation
+        )
+        jpath, jdata = _resolve_target_journal_for_write(resolved, key, journal_id=journal_id, env={})
+        kept = [c for c in journal_stage_checkpoints(jdata) if c.stage_index != checkpoint.stage_index]
+        jdata["checkpoints"] = [c.to_record() for c in sorted([*kept, checkpoint], key=lambda c: c.stage_index)]
+        _touch_journal(jdata)
+        _write_json_atomic(jpath, jdata)
+
+
+def journal_stage_checkpoints(jdata: Mapping[str, Any]) -> list[StageCheckpoint]:
+    """Return a journal's stage checkpoints; a journal written before checkpoints existed has none."""
+    records = jdata.get("checkpoints", [])
+    try:
+        if not isinstance(records, list):
+            raise ValueError("checkpoints must be a list")
+        return [StageCheckpoint.from_record(record) for record in records]
+    except ValueError as exc:
+        raise _checkpoint_refusal("checkpoint_corrupt", f"journaled stage checkpoints are malformed: {exc}") from None
+
+
 def record_state_checks(
     device: str,
     specs: Sequence[Mapping[str, Any]],
@@ -1812,7 +2125,7 @@ def finalize_journal(
     from .lock import (
         LockError,
         _assert_not_symlink,
-        _authority_host_matches,
+        _record_authority_matches,
         _ensure_lock_dir,
         _iso_utc,
         _mutex,
@@ -1840,7 +2153,7 @@ def finalize_journal(
 
         # D3 authority host check before touching journal or device.
         j_auth = str(jdata.get("authority_host") or "")
-        if j_auth and not _authority_host_matches(j_auth, local_host=local_host, allow_local_alias=False):
+        if not _record_authority_matches(jdata, lock_root=resolved, local_host=local_host):
             raise LockError(
                 f"authority conflict: journal belongs to host {j_auth!r}",
                 reason="authority_conflict",
