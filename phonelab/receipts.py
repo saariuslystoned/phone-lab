@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from .adb import redact_text
 from .evidence import VALID_CLAIMS, VALID_EVIDENCE_TIERS, VALID_VERDICTS
 from .faults import diff_fault_snapshots
+from .handoff import validate_failure_outcome
 from .journal import StateResult
 from .vitals import redact_obj, summarize_vitals
 
@@ -214,12 +215,14 @@ def build_session_receipt(
     redaction_rules: Sequence[str] = ("serial", "tcp_endpoint", "adb_tls", "host_path"),
     raw_artifacts_private: bool = True,
     state_checks: Sequence[Mapping[str, Any]] | None = None,
+    failure_outcome: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a versioned `phonelab.session-receipt.v1` dictionary.
 
     Raw artifacts remain private by default (`raw_artifacts_private=True`). `state_checks` takes the
     redacted results from `journal.complete_state_checks` or `finalize_journal`; the receipt has a
-    `state_checks` section only when it is given.
+    `state_checks` section only when it is given. `failure_outcome`, when provided, is validated
+    against the closed 8-class failure taxonomy and omitted when `None`.
     """
     oid = _validate_run_id(run_id)
     if not str(workload).strip():
@@ -255,6 +258,12 @@ def build_session_receipt(
             f"{sorted(_INCOMPLETE_TEARDOWN_DISPOSITIONS)}"
         )
 
+    norm_failure = (
+        _scrub_paths(validate_failure_outcome(failure_outcome))
+        if failure_outcome is not None
+        else None
+    )
+
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
         "schema_version": RECEIPT_SCHEMA_VERSION,
@@ -285,7 +294,116 @@ def build_session_receipt(
     }
     if norm_state is not None:
         receipt["state_checks"] = norm_state
+    if norm_failure is not None:
+        receipt["failure_outcome"] = norm_failure
     return redact_obj(receipt)
+
+
+def validate_session_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a `phonelab.session-receipt.v1` dictionary, including optional `failure_outcome`.
+
+    Raises `ValueError` on schema or taxonomy violations; keeps receipts without `failure_outcome`
+    fully backwards-compatible.
+    """
+    if not isinstance(receipt, Mapping):
+        raise ValueError("session receipt must be a mapping")
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        raise ValueError(f"invalid receipt schema {receipt.get('schema')!r}; expected {RECEIPT_SCHEMA!r}")
+    schema_version = receipt.get("schema_version")
+    if not isinstance(schema_version, str) or not schema_version.strip():
+        raise ValueError("receipt schema_version must be a non-empty string")
+
+    oid = _validate_run_id(receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else "")
+    workload = receipt.get("workload")
+    variant = receipt.get("variant")
+    if not isinstance(workload, str) or not workload.strip():
+        raise ValueError("receipt workload must be a non-empty string")
+    if not isinstance(variant, str) or not variant.strip():
+        raise ValueError("receipt variant must be a non-empty string")
+
+    timing = receipt.get("timing")
+    if not isinstance(timing, Mapping):
+        raise ValueError("receipt timing must be a mapping")
+    artifacts = receipt.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise ValueError("receipt artifacts must be a list")
+    norm_artifacts = _normalize_artifacts(artifacts)
+
+    for key in ("capabilities", "thermals", "faults"):
+        if not isinstance(receipt.get(key), Mapping):
+            raise ValueError(f"receipt {key} must be a mapping")
+
+    claims_raw = receipt.get("verification_claims")
+    if not isinstance(claims_raw, list):
+        raise ValueError("receipt verification_claims must be a list")
+    norm_claims = [_normalize_claim(c) for c in claims_raw]
+
+    teardown = receipt.get("teardown")
+    if not isinstance(teardown, Mapping):
+        raise ValueError("receipt teardown must be a mapping")
+    disposition = teardown.get("disposition")
+    if disposition not in VALID_TEARDOWN_DISPOSITIONS:
+        raise ValueError(
+            f"invalid teardown.disposition {disposition!r}; "
+            f"expected one of {sorted(VALID_TEARDOWN_DISPOSITIONS)}"
+        )
+
+    redaction = receipt.get("redaction")
+    if not isinstance(redaction, Mapping):
+        raise ValueError("receipt redaction must be a mapping")
+    redaction_status = redaction.get("status")
+    if redaction_status not in VALID_REDACTION_STATUSES:
+        raise ValueError(
+            f"invalid redaction.status {redaction_status!r}; "
+            f"expected one of {sorted(VALID_REDACTION_STATUSES)}"
+        )
+
+    norm_state: dict[str, Any] | None = None
+    if "state_checks" in receipt and receipt["state_checks"] is not None:
+        sc = receipt["state_checks"]
+        if not isinstance(sc, Mapping) or not isinstance(sc.get("results"), list):
+            raise ValueError("receipt state_checks must be a mapping with a results list")
+        norm_state = _normalize_state_checks(sc["results"])
+        if "complete" in sc and bool(sc["complete"]) != norm_state["complete"]:
+            raise ValueError("receipt state_checks.complete does not match check results")
+        if not norm_state["complete"] and disposition not in _INCOMPLETE_TEARDOWN_DISPOSITIONS:
+            raise ValueError(
+                f"a required state check is not restored; teardown.disposition must be one of "
+                f"{sorted(_INCOMPLETE_TEARDOWN_DISPOSITIONS)}"
+            )
+
+    norm_failure: dict[str, Any] | None = None
+    if "failure_outcome" in receipt and receipt["failure_outcome"] is not None:
+        norm_failure = _scrub_paths(validate_failure_outcome(receipt["failure_outcome"]))
+
+    validated: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "schema_version": schema_version.strip(),
+        "run_id": oid,
+        "workload": _scrub_paths(workload.strip()),
+        "variant": _scrub_paths(variant.strip()),
+        "timing": _scrub_paths(dict(timing)),
+        "artifacts": norm_artifacts,
+        "capabilities": _scrub_paths(dict(receipt["capabilities"])),
+        "thermals": _scrub_paths(dict(receipt["thermals"])),
+        "faults": _scrub_paths(dict(receipt["faults"])),
+        "verification_claims": norm_claims,
+        "teardown": {
+            "disposition": disposition,
+            "unresolved_journal": bool(teardown.get("unresolved_journal", False)),
+            "details": _scrub_paths(str(teardown.get("details") or "").strip()),
+        },
+        "redaction": {
+            "status": redaction_status,
+            "raw_artifacts_private": bool(redaction.get("raw_artifacts_private", True)),
+            "rules_applied": [str(r) for r in (redaction.get("rules_applied") or ())],
+        },
+    }
+    if norm_state is not None:
+        validated["state_checks"] = norm_state
+    if norm_failure is not None:
+        validated["failure_outcome"] = norm_failure
+    return redact_obj(validated)
 
 
 def format_session_summary(receipt: Mapping[str, Any]) -> str:
@@ -327,6 +445,13 @@ def format_session_summary(receipt: Mapping[str, Any]) -> str:
     if state:
         bits = "; ".join(f"{r['check_id']} {r['category']}={r['status']}" for r in state["results"])
         lines.append(f"state_checks: {'complete' if state['complete'] else 'incomplete'} ({bits})")
+    failure = receipt.get("failure_outcome")
+    if isinstance(failure, Mapping):
+        lines.append(
+            f"failure: {failure.get('failure_class')} "
+            f"(retryable={str(bool(failure.get('retryable'))).lower()}, "
+            f"max_retries={failure.get('max_retries')}, exit_code={failure.get('exit_code')})"
+        )
     lines.append(
         f"teardown: {teardown.get('disposition')} (unresolved_journal={bool(teardown.get('unresolved_journal'))})"
     )

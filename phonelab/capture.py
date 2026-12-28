@@ -5,22 +5,53 @@ import argparse
 import hashlib
 import io
 import json
+import re
+import sys
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 from PIL import Image, ImageStat
 
 from . import displays as display_model
-from .adb import Adb, AdbError, PNG_SIGNATURE
+from .adb import Adb, AdbError, PNG_SIGNATURE, redact_text
 from .displays import Display
+from .handoff import OWNER_HANDOFF_EXIT_CODE, WAIT_UNLOCK, OwnerHandoff
 from .sessions import Registry
 
 JPEG_QUALITY = 80
 ERROR_BACKOFF_S = 1.0
+
+FOREGROUND_GUARD_SCHEMA = "phonelab.foreground-guard.v1"
+INTERRUPTION_ACTIVE_CALL = "active_call"
+INTERRUPTION_NOTIFICATION_SHADE = "notification_shade_visible"
+INTERRUPTION_NON_ALLOWED_FOREGROUND = "non_allowed_foreground"
+INTERRUPTION_PROBE_UNAVAILABLE = "guard_probe_unavailable"
+
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_CURRENT_FOCUS_RE = re.compile(
+    r"\b(?:mCurrentFocus|mFocusedWindow)\s*=\s*(?:(null)|Window\{[^\n}]*?\bu\d+\s+([^}\n]+?)\}|Window\{[^\n}]*?\s([^\s}]+)\})"
+)
+_FOCUSED_APP_RE = re.compile(
+    r"\bmFocusedApp\s*=\s*ActivityRecord\{[^\n}]*?\s([A-Za-z][A-Za-z0-9_.]*)/([^\s}]+)"
+)
+_TOP_RESUMED_RE = re.compile(
+    r"\btopResumedActivity\s*[:=]\s*ActivityRecord\{[^\n}]*?\s([A-Za-z][A-Za-z0-9_.]*)/([^\s}]+)"
+)
+_RESUMED_ACTIVITY_RE = re.compile(
+    r"\b(?:mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{[^\n}]*?\s([A-Za-z][A-Za-z0-9_.]*)/([^\s}]+)"
+)
+_SHADE_WINDOW_RE = re.compile(r"\b(?:NotificationShade|StatusBar)\b")
+_SHADE_EXPANDED_FLAG_RE = re.compile(
+    r"\b(?:mPanelExpanded|panelExpanded|mExpandedVisible|mStatusBarExpanded|mShadeExpanded|shadeExpanded|isShadeExpanded)\s*=\s*true\b",
+    re.I,
+)
+_CALL_STATE_RE = re.compile(r"\bmCallState\s*=\s*([A-Za-z0-9_]+)", re.I)
+_FG_CALL_STATE_RE = re.compile(r"\bmForegroundCallState\s*=\s*([A-Za-z0-9_]+)", re.I)
+_CALL_STATE_TOKEN_RE = re.compile(r"\b(?:CALL_STATE_)?(RINGING|OFFHOOK|IDLE)\b")
 
 
 class CaptureError(Exception):
@@ -431,6 +462,317 @@ def _capture_output_paths(
     return frames, burst_dir / "capture.json"
 
 
+def _normalize_allowed_packages(allowed_packages: Sequence[str] | None) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in allowed_packages or ():
+        pkg = str(raw).strip()
+        if not pkg or pkg in seen:
+            continue
+        seen.add(pkg)
+        out.append(pkg)
+    return tuple(out)
+
+
+def _safe_device_label(adb: Any, device: str = "unknown") -> str:
+    redact = getattr(adb, "redact", redact_text)
+    if device and str(device).strip() and str(device).strip().lower() != "unknown":
+        return redact(str(device).strip()) or "unknown"
+    for attr in ("tag", "lock_key", "device_codename", "model"):
+        val = getattr(adb, attr, None)
+        if isinstance(val, str) and val.strip() and val.strip().lower() != "unknown":
+            return redact(val.strip()) or "unknown"
+    return "unknown"
+
+
+def _parse_call_state(telephony_text: str) -> tuple[bool, str | None, bool]:
+    """Parse read-only `dumpsys telephony.registry` live state (ignoring historical Local logs)."""
+    if not telephony_text or not telephony_text.strip():
+        return False, None, False
+    # Exclude trailing historical log buffer so past calls never trigger false positives.
+    live_text = re.split(r"(?mi)^\s*Local logs\s*:", telephony_text, maxsplit=1)[0]
+
+    observed = False
+    state: str | None = None
+    active = False
+
+    for match in _CALL_STATE_RE.finditer(live_text):
+        val = match.group(1).strip().upper()
+        if val in ("1", "RINGING", "CALL_STATE_RINGING"):
+            return True, "ringing", True
+        if val in ("2", "OFFHOOK", "CALL_STATE_OFFHOOK"):
+            return True, "offhook", True
+        if val in ("0", "IDLE", "CALL_STATE_IDLE"):
+            observed = True
+            if state is None:
+                state = "idle"
+
+    for match in _FG_CALL_STATE_RE.finditer(live_text):
+        val = match.group(1).strip().upper()
+        if val in ("1", "2", "3", "4", "5", "6", "ACTIVE", "HOLDING", "DIALING", "ALERTING", "INCOMING", "WAITING", "RINGING", "OFFHOOK"):
+            return True, "active", True
+        if val in ("0", "IDLE"):
+            observed = True
+            if state is None:
+                state = "idle"
+
+    for match in _CALL_STATE_TOKEN_RE.finditer(live_text):
+        tok = match.group(1).upper()
+        if tok == "RINGING":
+            return True, "ringing", True
+        if tok == "OFFHOOK":
+            return True, "offhook", True
+        if tok == "IDLE":
+            observed = True
+            if state is None:
+                state = "idle"
+
+    return observed, state, active
+
+
+def _parse_window_focus(window_text: str) -> dict[str, Any]:
+    """Parse focused window, focused package, and notification shade expansion from `dumpsys window`."""
+    if not window_text or not window_text.strip():
+        return {
+            "observed": False,
+            "focused_window": None,
+            "focused_package": None,
+            "notification_shade_visible": False,
+        }
+
+    observed = False
+    focused_window: str | None = None
+    focused_package: str | None = None
+    shade_visible = bool(_SHADE_EXPANDED_FLAG_RE.search(window_text))
+
+    for match in _CURRENT_FOCUS_RE.finditer(window_text):
+        observed = True
+        if match.group(1) == "null":
+            continue
+        title = (match.group(2) or match.group(3) or "").strip()
+        if not title:
+            continue
+        if focused_window is None:
+            focused_window = title
+        if _SHADE_WINDOW_RE.search(title):
+            shade_visible = True
+        pkg = title.split("/", 1)[0].strip() if "/" in title else title
+        if _PACKAGE_NAME_RE.match(pkg) and focused_package is None:
+            focused_package = pkg
+
+    if focused_package is None:
+        m_app = _FOCUSED_APP_RE.search(window_text)
+        if m_app:
+            observed = True
+            pkg = m_app.group(1).strip()
+            if _PACKAGE_NAME_RE.match(pkg):
+                focused_package = pkg
+
+    if shade_visible:
+        observed = True
+
+    return {
+        "observed": observed,
+        "focused_window": focused_window,
+        "focused_package": focused_package,
+        "notification_shade_visible": shade_visible,
+    }
+
+
+def _parse_resumed_package(activity_text: str) -> str | None:
+    """Extract the top resumed activity package from `dumpsys activity activities`."""
+    if not activity_text or not activity_text.strip():
+        return None
+    for pattern in (_TOP_RESUMED_RE, _RESUMED_ACTIVITY_RE):
+        for match in pattern.finditer(activity_text):
+            pkg = match.group(1).strip()
+            if _PACKAGE_NAME_RE.match(pkg):
+                return pkg
+    return None
+
+
+def observe_foreground_guard(
+    adb: Adb,
+    *,
+    allowed_packages: Sequence[str] = (),
+    device: str = "unknown",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Read-only observation of active phone calls, notification shade expansion, and foreground package.
+
+    Fails conservatively (`ok=False`, `observable=False`) if `dumpsys` probes fail or return
+    empty/unparseable output so active calls, expanded shades, or foreground switches are never
+    silently ignored.
+    """
+    redact = getattr(adb, "redact", redact_text)
+    allowed = _normalize_allowed_packages(allowed_packages)
+    safe_dev = _safe_device_label(adb, device)
+    probe_errors: dict[str, str] = {}
+
+    def _run_probe(label: str, *cmd: str) -> str:
+        try:
+            out = adb.shell(*cmd, timeout=timeout)
+            return out if isinstance(out, str) else ""
+        except Exception as exc:
+            probe_errors[label] = redact(str(exc))[:200]
+            return ""
+
+    window_text = _run_probe("window_displays", "dumpsys", "window", "displays")
+    win = _parse_window_focus(window_text)
+    if not win["observed"] and "window_displays" not in probe_errors:
+        fallback_win_text = _run_probe("window_windows", "dumpsys", "window", "windows")
+        if fallback_win_text:
+            win = _parse_window_focus(fallback_win_text)
+
+    activity_text = _run_probe("activity_activities", "dumpsys", "activity", "activities")
+    resumed_package = _parse_resumed_package(activity_text)
+
+    telephony_text = _run_probe("telephony_registry", "dumpsys", "telephony.registry")
+    call_observed, call_state, active_call = _parse_call_state(telephony_text)
+
+    focused_window = redact(win["focused_window"]) if win["focused_window"] else None
+    focused_package = win["focused_package"]
+    shade_visible = bool(win["notification_shade_visible"])
+    foreground_package = focused_package or resumed_package
+
+    # Evaluate explicit interruption signals first so partial probe failures never mask an active call/shade.
+    interruption_reason: str | None = None
+    if active_call:
+        interruption_reason = INTERRUPTION_ACTIVE_CALL
+    elif shade_visible:
+        interruption_reason = INTERRUPTION_NOTIFICATION_SHADE
+    elif allowed and foreground_package is not None and foreground_package not in allowed:
+        interruption_reason = INTERRUPTION_NON_ALLOWED_FOREGROUND
+
+    window_observable = bool(win["observed"] or resumed_package is not None)
+    observable = (
+        not probe_errors
+        and window_observable
+        and call_observed
+        and (not allowed or foreground_package is not None)
+    )
+
+    if interruption_reason is None and not observable:
+        interruption_reason = INTERRUPTION_PROBE_UNAVAILABLE
+
+    interrupted = interruption_reason is not None
+    return {
+        "schema": FOREGROUND_GUARD_SCHEMA,
+        "ok": not interrupted,
+        "device": safe_dev,
+        "interrupted": interrupted,
+        "interruption_reason": interruption_reason,
+        "observable": observable,
+        "active_call": active_call,
+        "call_state": call_state,
+        "notification_shade_visible": shade_visible,
+        "focused_window": focused_window,
+        "focused_package": focused_package,
+        "resumed_package": resumed_package,
+        "foreground_package": foreground_package,
+        "allowed_packages": list(allowed),
+        "probe_errors": probe_errors,
+    }
+
+
+def assert_foreground_uninterrupted(
+    adb: Adb,
+    *,
+    allowed_packages: Sequence[str] = (),
+    device: str = "unknown",
+    phase: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Assert no active call, notification shade, or non-allowed foreground app is present.
+
+    Raises `OwnerHandoff(WAIT_UNLOCK, ...)` (CLI exit 20, never auto-retried) when interrupted or
+    when the read-only `dumpsys` probes fail/cannot be parsed.
+    """
+    obs = observe_foreground_guard(
+        adb,
+        allowed_packages=allowed_packages,
+        device=device,
+        timeout=timeout,
+    )
+    if obs["ok"]:
+        return obs
+
+    reason = str(obs["interruption_reason"] or INTERRUPTION_PROBE_UNAVAILABLE)
+    safe_dev = str(obs["device"] or "unknown")
+    allowed = obs["allowed_packages"]
+    fg = obs["foreground_package"]
+
+    if reason == INTERRUPTION_ACTIVE_CALL:
+        explanation = (
+            f"Active or ringing phone call detected (state={obs['call_state']}); "
+            "pausing to avoid disturbing the owner or spoiling the capture."
+        )
+        resume = (
+            f"Wait until the phone call ends and return device '{safe_dev}' to the target app, "
+            "then re-run the command."
+        )
+    elif reason == INTERRUPTION_NOTIFICATION_SHADE:
+        explanation = (
+            "Notification shade or status bar panel is expanded; "
+            "pausing to avoid capturing personal notifications or spoiling the capture."
+        )
+        resume = (
+            f"Dismiss the notification shade on device '{safe_dev}' and return to the target app, "
+            "then re-run the command."
+        )
+    elif reason == INTERRUPTION_NON_ALLOWED_FOREGROUND:
+        allowed_s = ", ".join(allowed)
+        explanation = (
+            f"Foreground package '{fg}' is outside allowed packages ({allowed_s}); "
+            "pausing because owner or system focus moved away from the target app."
+        )
+        resume = (
+            f"Return device '{safe_dev}' to an allowed foreground package ({allowed_s}), "
+            "then re-run the command."
+        )
+    else:
+        missing_bits: list[str] = []
+        if obs["probe_errors"]:
+            missing_bits.append("probe_errors=" + ",".join(sorted(obs["probe_errors"])))
+        if not obs["call_state"]:
+            missing_bits.append("call_state_unobservable")
+        if obs["focused_window"] is None and obs["foreground_package"] is None:
+            missing_bits.append("window_focus_unobservable")
+        elif allowed and obs["foreground_package"] is None:
+            missing_bits.append("foreground_package_unobservable")
+        detail_str = "; ".join(missing_bits) or "unparseable dumpsys output"
+        explanation = (
+            f"Focus guard could not reliably verify foreground/call state ({detail_str}); "
+            "failing closed to protect owner activity."
+        )
+        resume = (
+            f"Verify device '{safe_dev}' is unlocked, responsive, and showing the target app, "
+            "then re-run the command."
+        )
+
+    details: dict[str, Any] = {
+        "interruption_reason": reason,
+        "foreground_package": fg,
+        "focused_window": obs["focused_window"],
+        "allowed_packages": list(allowed),
+        "call_state": obs["call_state"],
+        "notification_shade_visible": obs["notification_shade_visible"],
+        "observable": obs["observable"],
+    }
+    if phase:
+        details["phase"] = phase
+    if obs["probe_errors"]:
+        details["probe_errors"] = dict(obs["probe_errors"])
+
+    raise OwnerHandoff(
+        WAIT_UNLOCK,
+        device=safe_dev,
+        explanation=explanation,
+        resume_instruction=resume,
+        details=details,
+    )
+
+
 def capture_still(
     adb: Adb,
     *,
@@ -443,9 +785,21 @@ def capture_still(
     interval_ms: int = 500,
     displays: list[Display] | None = None,
     device_dir: Path | None = None,
+    focus_guard: bool = False,
+    allowed_packages: Sequence[str] = (),
 ) -> dict:
     """Capture one or a burst of verified PNG stills from a resolved display and write a JSON manifest."""
     redact = getattr(adb, "redact", lambda s: s)
+    allowed = _normalize_allowed_packages(allowed_packages)
+    pre_guard: dict[str, Any] | None = None
+    post_guard: dict[str, Any] | None = None
+    if focus_guard:
+        pre_guard = assert_foreground_uninterrupted(
+            adb,
+            allowed_packages=allowed,
+            phase="pre_capture",
+        )
+
     try:
         all_displays = displays if displays is not None else display_model.inventory(adb)
         display = display_model.resolve_display(all_displays, display_selector)
@@ -466,6 +820,7 @@ def capture_still(
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     frames_meta: list[dict] = []
+    written_paths: list[Path] = []
     all_ok = True
     errors: list[str] = []
 
@@ -489,6 +844,7 @@ def capture_still(
         analysis = analyze_frame_nonblack(png_bytes, min_bytes=min_bytes)
         fpath.parent.mkdir(parents=True, exist_ok=True)
         fpath.write_bytes(png_bytes)
+        written_paths.append(fpath)
         sha = hashlib.sha256(png_bytes).hexdigest()
         frame_ok = True
         if assert_nonblack and not analysis["ok"]:
@@ -506,6 +862,21 @@ def capture_still(
             **analysis,
         })
 
+    if focus_guard:
+        try:
+            post_guard = assert_foreground_uninterrupted(
+                adb,
+                allowed_packages=allowed,
+                phase="post_capture",
+            )
+        except OwnerHandoff:
+            for fpath in written_paths:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
     result = {
         "schema": "phone-lab.capture.v1",
         "ok": all_ok,
@@ -520,6 +891,14 @@ def capture_still(
         "manifest_path": redact(str(manifest_path)),
         "exit_code": 0 if all_ok else 1,
     }
+    if focus_guard:
+        result["focus_guard"] = {
+            "enabled": True,
+            "ok": True,
+            "allowed_packages": list(allowed),
+            "pre": pre_guard,
+            "post": post_guard,
+        }
     if errors:
         result["error"] = redact("; ".join(dict.fromkeys(errors)))
 
@@ -541,6 +920,17 @@ def register_capture_cli(subparsers: argparse._SubParsersAction, device_parent: 
     cap.add_argument("--crop-status-bar", action="store_true", help="crop display status_bar_px from top of PNG")
     cap.add_argument("--burst", type=int, default=1, help="number of frames to capture")
     cap.add_argument("--interval-ms", type=int, default=500, help="delay between burst frames in ms")
+    cap.add_argument(
+        "--focus-guard",
+        action="store_true",
+        help="fail closed (exit 20) on active call, expanded notification shade, or non-allowed foreground",
+    )
+    cap.add_argument(
+        "--allowed-package",
+        action="append",
+        default=[],
+        help="allowed foreground package for focus guard (repeatable; implies --focus-guard)",
+    )
     if "--json" not in cap._option_string_actions:
         cap.add_argument("--json", action="store_true", help="print result JSON to stdout")
     if "--runs-dir" not in cap._option_string_actions:
@@ -553,23 +943,33 @@ def register_capture_cli(subparsers: argparse._SubParsersAction, device_parent: 
 def handle_capture_cli(args: argparse.Namespace, adb: Adb, device_dir: Path) -> int:
     """Execute `phonelab capture` and return the process exit code."""
     redact = getattr(adb, "redact", lambda s: s)
-    result = capture_still(
-        adb,
-        display_selector=args.display,
-        out_path=args.out,
-        assert_nonblack=args.assert_nonblack,
-        min_bytes=args.min_bytes,
-        crop_status_bar=args.crop_status_bar,
-        burst=args.burst,
-        interval_ms=args.interval_ms,
-        device_dir=device_dir,
-    )
+    allowed_packages = tuple(getattr(args, "allowed_package", None) or ())
+    focus_guard = bool(getattr(args, "focus_guard", False) or allowed_packages)
+    try:
+        result = capture_still(
+            adb,
+            display_selector=args.display,
+            out_path=args.out,
+            assert_nonblack=args.assert_nonblack,
+            min_bytes=args.min_bytes,
+            crop_status_bar=args.crop_status_bar,
+            burst=args.burst,
+            interval_ms=args.interval_ms,
+            device_dir=device_dir,
+            focus_guard=focus_guard,
+            allowed_packages=allowed_packages,
+        )
+    except OwnerHandoff as exc:
+        if getattr(args, "json", False):
+            print(redact(json.dumps(exc.to_payload(command="capture"), indent=2)))
+        else:
+            print(redact(exc.format_text()), file=sys.stderr)
+        return OWNER_HANDOFF_EXIT_CODE
     if args.json:
         print(redact(json.dumps(result, indent=2)))
     elif result.get("ok"):
         for f in result.get("frames", []):
             print(redact(f"{f['path']} ({f['width']}x{f['height']}, {f['bytes']} bytes)"))
     else:
-        import sys
         print(redact(f"error: {result.get('error', 'capture failed')}"), file=sys.stderr)
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
