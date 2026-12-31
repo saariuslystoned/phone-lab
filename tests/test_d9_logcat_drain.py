@@ -853,7 +853,8 @@ class FailClosedGapAndClassificationTests(unittest.TestCase):
         d_eof.start()
         c_eof.write_stdout("--------- beginning of main\n" + _ts_line(-5.0, "ok") + "\n")
         self.assertTrue(_wait_until(lambda: d_eof.snapshot_section()["lines_scanned"] >= 1))
-        c_eof.stdout.close()
+        with c_eof._io_lock:
+            c_eof._out_w.close()
         self.assertTrue(_wait_until(lambda: d_eof.snapshot_section()["gap_reason"] == "stream_interrupted"))
         after_eof = capture_fault_snapshot(adb_eof, logcat_drain=d_eof)
         self._assert_invalid_evidence_gap(diff_fault_snapshots(before, after_eof), "stream_interrupted")
