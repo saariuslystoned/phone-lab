@@ -570,6 +570,7 @@ class LegacyReceiptTests(unittest.TestCase):
                 "verification_claims",
                 "teardown",
                 "redaction",
+                "runtime_provenance",
             },
         )
         self.assertEqual((receipt["schema"], receipt["schema_version"]), ("phonelab.session-receipt.v1", "1.0.0"))

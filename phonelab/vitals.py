@@ -2016,12 +2016,18 @@ def run_thermal_workflow(
 
     # A unique owner means an existing lease is always refused, never silently joined and then released.
     lease_owner = f"{owner.strip()}:thermal-{secrets.token_hex(4)}"
+    lease_stage_lock = threading.Lock()
+    active_stage: list[str | None] = ["cooldown"]
+    active_eta_s: list[float | None] = [float(spec.cooldown_timeout_s)]
     lease = acquire_lock(
         key,
         owner=lease_owner,
         ttl_s=_WORKFLOW_LEASE_TTL_S,
         lock_dir=lock_dir,
         command="thermal-workflow",
+        workload=None,
+        stage="cooldown",
+        eta_s=float(spec.cooldown_timeout_s),
         session=True,
         adb=adb,
         pool_config=pool_config,
@@ -2039,8 +2045,17 @@ def run_thermal_workflow(
 
     def _heartbeat(stop: threading.Event) -> None:
         while not stop.wait(_WORKFLOW_LEASE_TTL_S / 3.0):
+            with lease_stage_lock:
+                cur_stage = active_stage[0]
+                cur_eta_s = active_eta_s[0]
             try:
-                renew_lock(key, ttl_s=_WORKFLOW_LEASE_TTL_S, **credentials)
+                renew_lock(
+                    key,
+                    ttl_s=_WORKFLOW_LEASE_TTL_S,
+                    stage=cur_stage,
+                    eta_s=cur_eta_s,
+                    **credentials,
+                )
             except LockError:
                 lease_lost.set()
                 return
@@ -2066,9 +2081,15 @@ def run_thermal_workflow(
             key, adb=adb, is_safe_inactive=None if run.settled else lambda: False, **credentials
         )
 
+    def _update_lease_stage(stage: str, eta_s: float) -> None:
+        with lease_stage_lock:
+            active_stage[0] = stage
+            active_eta_s[0] = eta_s
+
     def _start_sampling() -> None:
         """Start a fresh guard and sampler, and wait for the start gate."""
         nonlocal sampler
+        _update_lease_stage("cooldown", float(spec.cooldown_timeout_s))
         run.guard = ThermalGuard(spec)
         sampler = _StoppableThread(_sample, "phonelab-workflow-sensor")
         sampler.start()
@@ -2215,6 +2236,12 @@ def run_thermal_workflow(
                         if halted := run.halt_verdict():
                             run.halt(halted)
                         else:
+                            remaining_s = sum(
+                                float(s.deadline_s)
+                                for j, s in enumerate(spec.stages, 1)
+                                if j >= index and j not in reused
+                            )
+                            _update_lease_stage(f"{_stage_id(index)}:{stage.op}", remaining_s)
                             if out_dir is not None:
                                 stage_dir = Path(out_dir) / _stage_id(index)
                                 if run.transport is not None:
@@ -2267,6 +2294,8 @@ def run_thermal_workflow(
         exit_code = OWNER_HANDOFF_EXIT_CODE
     elif teardown == "failed" and exit_code == 0:
         exit_code = 4
+    from .provenance import collect_runtime_provenance
+
     return redact_obj(
         {
             "schema": THERMAL_WORKFLOW_RESULT_SCHEMA,
@@ -2296,6 +2325,7 @@ def run_thermal_workflow(
             "teardown_error": teardown_error,
             "lease_released": released,
             "handoff": handoff,
+            "runtime_provenance": collect_runtime_provenance(redact_paths=False),
         },
         adb,
     )
@@ -2430,7 +2460,8 @@ def _run_bench_body(
     lock_owner: str | None = None,
     journal_id: str | None = None,
 ) -> tuple[int, dict]:
-    from .faults import capture_fault_snapshot, check_stuck_gpu, diff_fault_snapshots
+    from .faults import LogcatDrain, capture_fault_snapshot, check_stuck_gpu, diff_fault_snapshots
+    from .provenance import collect_runtime_provenance
 
     busy = check_live_busy_processes(adb)
     if busy:
@@ -2457,15 +2488,10 @@ def _run_bench_body(
 
     before_faults = None
     gpu_preflight = None
-    if not getattr(args, "no_preflight_faults", False):
-        gpu_preflight = check_stuck_gpu(adb)
-        if gpu_preflight.get("wedged"):
-            raise VitalsGateError(
-                f"GPU preflight wedge detected: {', '.join(gpu_preflight.get('reasons', []))}",
-                exit_code=3,
-            )
-        before_faults = capture_fault_snapshot(adb, logcat_lines=None)
-
+    eff_lock_dir = lock_dir if lock_dir is not None else getattr(args, "lock_dir", None)
+    eff_owner = lock_owner if lock_owner is not None else getattr(args, "lock_owner", None)
+    use_drain = not getattr(args, "no_preflight_faults", False) and hasattr(adb, "_prefix")
+    drain: LogcatDrain | None = None
     stop_evt = threading.Event()
     sample_lock = threading.Lock()
     interval = float(getattr(args, "sample_interval", 0.0) or 0.0)
@@ -2485,44 +2511,59 @@ def _run_bench_body(
     cmd_error: str | None = None
     cmd_stdout = ""
     cmd_ok = True
+    fault_diff = None
 
-    brightness = getattr(args, "brightness", None)
-    eff_lock_dir = lock_dir if lock_dir is not None else getattr(args, "lock_dir", None)
-    eff_owner = lock_owner if lock_owner is not None else getattr(args, "lock_owner", None)
-    use_journal = brightness is not None and lock_info is not None and not getattr(args, "no_lock", False)
-    guard_ctx = BrightnessGuard(
-        adb,
-        target_level=brightness,
-        lock_dir=(eff_lock_dir or lock_info.get("lock_dir") or os.environ.get("PHONELAB_LOCK_DIR")) if use_journal else None,
-        owner=eff_owner or (str(lock_info.get("owner")) if use_journal and lock_info.get("owner") else None),
-        generation=int(lock_info["generation"]) if use_journal and isinstance(lock_info.get("generation"), int) else None,
-        journal_id=journal_id if use_journal else None,
-    )
-    with guard_ctx:
-        if interval > 0:
-            sampler_thread = threading.Thread(target=_sampler, daemon=True)
-            sampler_thread.start()
-        try:
-            cmd_stdout = adb.shell(*cmd, timeout=max(60.0, float(getattr(args, "cool_timeout", 300.0))))
-        except Exception as exc:
-            cmd_ok = False
-            cmd_error = redact_text(str(exc), adb)
-        finally:
-            stop_evt.set()
-            if sampler_thread is not None:
-                sampler_thread.join(timeout=2.0)
+    try:
+        if not getattr(args, "no_preflight_faults", False):
+            gpu_preflight = check_stuck_gpu(adb)
+            if gpu_preflight.get("wedged"):
+                raise VitalsGateError(
+                    f"GPU preflight wedge detected: {', '.join(gpu_preflight.get('reasons', []))}",
+                    exit_code=3,
+                )
+            if use_drain:
+                drain = LogcatDrain(adb, lease=lock_info, lock_dir=eff_lock_dir)
+                drain.start()
+            before_faults = capture_fault_snapshot(adb, logcat_lines=None)
 
-    end_sample = collect_vitals(adb, package=args.package)
-    with sample_lock:
-        samples.append(end_sample)
-    if args.log:
-        append_jsonl(args.log, end_sample, adb=adb)
+        brightness = getattr(args, "brightness", None)
+        use_journal = brightness is not None and lock_info is not None and not getattr(args, "no_lock", False)
+        guard_ctx = BrightnessGuard(
+            adb,
+            target_level=brightness,
+            lock_dir=(eff_lock_dir or lock_info.get("lock_dir") or os.environ.get("PHONELAB_LOCK_DIR")) if use_journal else None,
+            owner=eff_owner or (str(lock_info.get("owner")) if use_journal and lock_info.get("owner") else None),
+            generation=int(lock_info["generation"]) if use_journal and isinstance(lock_info.get("generation"), int) else None,
+            journal_id=journal_id if use_journal else None,
+        )
+        with guard_ctx:
+            if interval > 0:
+                sampler_thread = threading.Thread(target=_sampler, daemon=True)
+                sampler_thread.start()
+            try:
+                cmd_stdout = adb.shell(*cmd, timeout=max(60.0, float(getattr(args, "cool_timeout", 300.0))))
+            except Exception as exc:
+                cmd_ok = False
+                cmd_error = redact_text(str(exc), adb)
+            finally:
+                stop_evt.set()
+                if sampler_thread is not None:
+                    sampler_thread.join(timeout=2.0)
+
+        end_sample = collect_vitals(adb, package=args.package)
+        with sample_lock:
+            samples.append(end_sample)
+        if args.log:
+            append_jsonl(args.log, end_sample, adb=adb)
+
+        if not getattr(args, "no_preflight_faults", False) and before_faults is not None:
+            after_faults = capture_fault_snapshot(adb, logcat_lines=None, logcat_drain=drain)
+            fault_diff = diff_fault_snapshots(before_faults, after_faults)
+    finally:
+        if drain is not None:
+            drain.stop()
 
     summary = summarize_vitals(samples)
-    fault_diff = None
-    if not getattr(args, "no_preflight_faults", False) and before_faults is not None:
-        after_faults = capture_fault_snapshot(adb, logcat_lines=None)
-        fault_diff = diff_fault_snapshots(before_faults, after_faults)
 
     if getattr(args, "run_dir", None):
         attach_to_run_json(args.run_dir, vitals=summary, faults=fault_diff, adb=adb)
@@ -2541,6 +2582,7 @@ def _run_bench_body(
             "gpu_preflight": gpu_preflight,
             "vitals": summary,
             "faults": fault_diff,
+            "runtime_provenance": collect_runtime_provenance(redact_paths=False),
         },
         adb,
     )

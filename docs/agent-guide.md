@@ -7,7 +7,7 @@ This reference is generated directly from [`phonelab/registry.py`](../phonelab/r
 Regenerate with `python3 tools/gen_agent_guide.py --write` and check parity with `python3 tools/gen_agent_guide.py --check`.
 
 Catalog summary: **48** commands (**18** typed, **30** compat).
-Describe fingerprint (SHA-256): `aa1d99a1a85a36632ffef50eac3694e3be4609cbdd9bc4bbdbaa5e3d7d069b66`.
+Describe fingerprint (SHA-256): `dad2ca7b69145e2334bb42b48f6d36962c3c2e09564d3f2a52e745ceaa02c6b8`.
 
 ## Safety Boundaries
 
@@ -188,6 +188,8 @@ acquire a cooperative device lock.
 | `--wait-timeout` | `float` | no | `0.0` | — | bounded wait in seconds for another holder to release (default 0: fail immediately) |
 | `--session` | `bool` | no | `false` | — | open a durable multi-turn session journal bound to this lease generation |
 | `--workload` | `str` | no | — | — | optional workload domain (e.g. gpu, edgetpu, freesched) |
+| `--stage` | `str` | no | — | — | optional active stage label visible to waiting callers |
+| `--eta-s` | `float` | no | — | — | optional expected remaining seconds until release (reported on contention) |
 | `--pid` | `int` | no | — | — | holder PID to monitor on this host (default: none; the lease lasts until release or TTL expiry) |
 | `--process-start-token` | `str` | no | — | — | optional holder process start token |
 | `--force` | `bool` | no | `false` | — | override an existing live lock |
@@ -222,6 +224,8 @@ renew an existing cooperative device lock.
 | --- | --- | --- | --- | --- | --- |
 | `--ttl` | `float` | no | `1800.0` | — | new TTL in seconds (default 1800) |
 | `--workload` | `str` | no | — | — | optional updated workload label |
+| `--stage` | `str` | no | — | — | optional active stage label visible to waiting callers |
+| `--eta-s` | `float` | no | — | — | optional expected remaining seconds until release (reported on contention) |
 | `--device-key` | `str` | no | — | — | explicit lock key (skip device resolution) |
 | `--pool-config` | `str` | no | — | — | override pool config path for fastboot/SSH alias lookup |
 
@@ -235,6 +239,8 @@ run a command under an exclusive single-host lease (lab devices only).
 | `--wait-timeout` | `float` | no | `30.0` | — | bounded wait deadline in seconds when contending for lock (default 30) |
 | `--heartbeat-interval` | `float` | no | — | — | optional heartbeat renewal interval in seconds (default ttl/3, max 15) |
 | `--workload` | `str` | no | — | — | optional workload domain label |
+| `--stage` | `str` | no | — | — | optional active stage label visible to waiting callers |
+| `--eta-s` | `float` | no | — | — | optional expected remaining seconds until release (reported on contention) |
 | `--grace-s` | `float` | no | `5.0` | — | SIGTERM-to-SIGKILL grace period in seconds for child group quiescence (default 5) |
 | `--device-key` | `str` | no | — | — | explicit lock key (skip device resolution) |
 | `--pool-config` | `str` | no | — | — | override pool config path for role check and host authority |
