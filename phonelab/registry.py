@@ -486,6 +486,18 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 help="optional workload domain (e.g. gpu, edgetpu, freesched)",
             ),
             ArgSpec(
+                dest="stage",
+                flags=("--stage",),
+                kind="str",
+                help="optional active stage label visible to waiting callers",
+            ),
+            ArgSpec(
+                dest="eta_s",
+                flags=("--eta-s",),
+                kind="float",
+                help="optional expected remaining seconds until release (reported on contention)",
+            ),
+            ArgSpec(
                 dest="pid",
                 flags=("--pid",),
                 kind="int",
@@ -541,6 +553,18 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 flags=("--workload",),
                 kind="str",
                 help="optional updated workload label",
+            ),
+            ArgSpec(
+                dest="stage",
+                flags=("--stage",),
+                kind="str",
+                help="optional active stage label visible to waiting callers",
+            ),
+            ArgSpec(
+                dest="eta_s",
+                flags=("--eta-s",),
+                kind="float",
+                help="optional expected remaining seconds until release (reported on contention)",
             ),
             ArgSpec(
                 dest="device_key",
@@ -655,6 +679,18 @@ TYPED_SPECS: tuple[CommandSpec, ...] = (
                 flags=("--workload",),
                 kind="str",
                 help="optional workload domain label",
+            ),
+            ArgSpec(
+                dest="stage",
+                flags=("--stage",),
+                kind="str",
+                help="optional active stage label visible to waiting callers",
+            ),
+            ArgSpec(
+                dest="eta_s",
+                flags=("--eta-s",),
+                kind="float",
+                help="optional expected remaining seconds until release (reported on contention)",
             ),
             ArgSpec(
                 dest="grace_s",

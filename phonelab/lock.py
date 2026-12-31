@@ -111,6 +111,7 @@ _UI_COMMANDS = {"tap", "double-tap", "drag", "swipe", "key", "dismiss-modals", "
 _KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DARWIN_MOUNT_RE = re.compile(r"^.+?\s+on\s+(.+?)\s+\(([^,)]+)")
+_NON_WS_CTL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class LockError(Exception):
@@ -127,12 +128,16 @@ class LockError(Exception):
         suggestion: str | None = None,
         next_action: str | None = None,
         exit_code: int | None = None,
+        holder: Mapping[str, Any] | None = None,
+        waited_ms: int | None = None,
     ) -> None:
         super().__init__(redact_text(message))
         self.reason = reason
         self.retryable = retryable
         self.suggestion = suggestion
         self.next_action = next_action
+        self.holder = dict(holder) if holder is not None else None
+        self.waited_ms = int(waited_ms) if waited_ms is not None else None
         if exit_code is not None:
             self.exit_code = int(exit_code)
 
@@ -906,7 +911,8 @@ def _iso_utc(epoch: float) -> str:
 
 def _parse_epoch(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        val = float(value)
+        return val if math.isfinite(val) else None
     if isinstance(value, str) and value.strip():
         text = value.strip()
         if text.endswith("Z"):
@@ -918,6 +924,90 @@ def _parse_epoch(value: Any) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
+    return None
+
+
+def _normalize_stage(stage: str | None) -> str | None:
+    """Strip ASCII control chars/newlines, collapse whitespace, redact, and truncate to 128 chars."""
+    if stage is None:
+        return None
+    cleaned = _NON_WS_CTL_RE.sub("", str(stage))
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return None
+    redacted = redact_text(collapsed).strip()
+    if not redacted:
+        return None
+    return redacted[:128].strip() or None
+
+
+def _validate_epoch_representable(val: float, label: str) -> float:
+    try:
+        _iso_utc(val)
+    except (OverflowError, OSError, ValueError):
+        raise LockError(
+            f"{label} is out of representable UTC range",
+            reason="invalid_eta",
+            retryable=False,
+            exit_code=2,
+        ) from None
+    return val
+
+
+def _resolve_expected_finish_epoch(
+    *,
+    now: float,
+    eta_s: float | None = None,
+    expected_finish_epoch: float | None = None,
+    expected_finish_at: str | None = None,
+) -> float | None:
+    """Validate and resolve optional expected-finish inputs into a UTC epoch timestamp."""
+    if eta_s is not None:
+        if isinstance(eta_s, bool) or not isinstance(eta_s, (int, float)):
+            raise LockError(
+                "eta_s must be a finite non-negative number",
+                reason="invalid_eta",
+                retryable=False,
+                exit_code=2,
+            )
+        val = float(eta_s)
+        if not math.isfinite(val) or val < 0:
+            raise LockError(
+                "eta_s must be a finite non-negative number",
+                reason="invalid_eta",
+                retryable=False,
+                exit_code=2,
+            )
+        return _validate_epoch_representable(float(now) + val, "eta_s")
+    if expected_finish_epoch is not None:
+        if isinstance(expected_finish_epoch, bool) or not isinstance(expected_finish_epoch, (int, float)):
+            raise LockError(
+                "expected_finish_epoch must be a finite number",
+                reason="invalid_eta",
+                retryable=False,
+                exit_code=2,
+            )
+        val = float(expected_finish_epoch)
+        if not math.isfinite(val):
+            raise LockError(
+                "expected_finish_epoch must be a finite number",
+                reason="invalid_eta",
+                retryable=False,
+                exit_code=2,
+            )
+        return _validate_epoch_representable(val, "expected_finish_epoch")
+    if expected_finish_at is not None:
+        if isinstance(expected_finish_at, str) and not expected_finish_at.strip():
+            return None
+        parsed = _parse_epoch(expected_finish_at) if isinstance(expected_finish_at, str) else None
+        if parsed is None or not math.isfinite(parsed):
+            raise LockError(
+                "expected_finish_at must be a valid ISO-8601 timestamp",
+                reason="invalid_eta",
+                retryable=False,
+                exit_code=2,
+            )
+        return _validate_epoch_representable(parsed, "expected_finish_at")
     return None
 
 
@@ -1066,6 +1156,9 @@ def _build_lock_payload(
     host: str | None = None,
     process_start_token: str | None = None,
     workload: str | None = None,
+    stage: str | None = None,
+    expected_finish_at: str | None = None,
+    expected_finish_epoch: float | None = None,
     lease_id: str | None = None,
     note: str | None = None,
     generation: int | None = None,
@@ -1136,6 +1229,17 @@ def _build_lock_payload(
         payload["host_fingerprint"] = host_fingerprint
     if managed_pgid is not None:
         payload["managed_pgid"] = int(managed_pgid)
+    norm_stage = _normalize_stage(stage)
+    if norm_stage is not None:
+        payload["stage"] = norm_stage
+    fin_ep = _resolve_expected_finish_epoch(
+        now=now,
+        expected_finish_epoch=expected_finish_epoch,
+        expected_finish_at=expected_finish_at,
+    )
+    if fin_ep is not None:
+        payload["expected_finish_at"] = _iso_utc(fin_ep)
+        payload["expected_finish_epoch"] = fin_ep
     return payload
 
 
@@ -1194,6 +1298,168 @@ def _sanitize_lock_record(data: dict[str, Any] | None) -> dict[str, Any] | None:
     found: list[str] = []
     _extract_serials(data, found)
     return _scrub_value(data, tuple(found))
+
+
+def _first_parsed_epoch(record: Mapping[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        parsed = _parse_epoch(record.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _build_holder_wait_metadata(existing: Mapping[str, Any] | None, *, now: float) -> dict[str, Any] | None:
+    """Build sanitized holder wait/ETA metadata for lock status and contention diagnostics."""
+    if not existing:
+        return None
+    sanitized = _sanitize_lock_record(dict(existing))
+    if not sanitized:
+        return None
+
+    exp_ep = _expiry_epoch(sanitized)
+    expires_in_s = round(max(0.0, exp_ep - now), 3) if exp_ep is not None else None
+    fin_ep = _first_parsed_epoch(sanitized, "expected_finish_epoch", "expected_finish_at")
+
+    if fin_ep is not None:
+        eta_s: float | None = round(max(0.0, fin_ep - now), 3)
+        eta_overrun_s = round(max(0.0, now - fin_ep), 3)
+        eta_source: str | None = "expected_finish"
+        expected_finish_at: str | None = _iso_utc(fin_ep)
+        expected_finish_epoch: float | None = fin_ep
+        suggested_wait_s: float | None = eta_s if eta_s > 0 else None
+    elif exp_ep is not None:
+        eta_s = expires_in_s
+        eta_overrun_s = round(max(0.0, now - exp_ep), 3)
+        eta_source = "lease_expiry"
+        expected_finish_at = None
+        expected_finish_epoch = None
+        suggested_wait_s = expires_in_s if (expires_in_s is not None and expires_in_s > 0) else None
+    else:
+        eta_s = None
+        eta_overrun_s = 0.0
+        eta_source = None
+        expected_finish_at = None
+        expected_finish_epoch = None
+        suggested_wait_s = None
+
+    hb_ep = _first_parsed_epoch(
+        sanitized,
+        "heartbeat_at_epoch",
+        "heartbeat_at",
+        "acquired_at_epoch",
+        "acquired_at",
+    )
+    heartbeat_age_s = round(max(0.0, now - hb_ep), 3) if hb_ep is not None else None
+    expires_at = sanitized.get("expires_at") or (_iso_utc(exp_ep) if exp_ep is not None else None)
+
+    return {
+        "owner": sanitized.get("owner"),
+        "workload": sanitized.get("workload"),
+        "phase": sanitized.get("phase"),
+        "stage": _normalize_stage(sanitized.get("stage")),
+        "mode": sanitized.get("mode"),
+        "generation": sanitized.get("generation"),
+        "command": sanitized.get("command"),
+        "acquired_at": sanitized.get("acquired_at"),
+        "heartbeat_at": sanitized.get("heartbeat_at"),
+        "heartbeat_age_s": heartbeat_age_s,
+        "expires_at": expires_at,
+        "expires_in_s": expires_in_s,
+        "expected_finish_at": expected_finish_at,
+        "expected_finish_epoch": expected_finish_epoch,
+        "eta_s": eta_s,
+        "eta_overrun_s": eta_overrun_s,
+        "eta_source": eta_source,
+        "suggested_wait_s": suggested_wait_s,
+    }
+
+
+def _read_live_holder_metadata(
+    meta_path: Path,
+    mutex_path: Path,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Safely read sanitized holder metadata under metadata mutex (never hold exec.lock when calling)."""
+    try:
+        with _mutex(mutex_path):
+            data = _read_json_nofollow(meta_path)
+    except (LockError, OSError):
+        return None
+    eff_now = time.time() if now is None else now
+    return _build_holder_wait_metadata(data, now=eff_now)
+
+
+def _format_holder_wait_detail(holder: Mapping[str, Any] | None) -> tuple[str, str | None]:
+    """Return `(compact_detail, next_action)` summarizing the active lock holder for callers."""
+    if not holder:
+        return ("", None)
+    parts: list[str] = []
+    if holder.get("owner"):
+        parts.append(f"owner={holder['owner']}")
+    if holder.get("stage"):
+        parts.append(f"stage={holder['stage']}")
+    if holder.get("workload"):
+        parts.append(f"workload={holder['workload']}")
+    if holder.get("phase"):
+        parts.append(f"phase={holder['phase']}")
+
+    eta_source = holder.get("eta_source")
+    eta_s = holder.get("eta_s")
+    overrun_s = holder.get("eta_overrun_s")
+    exp_fin_at = holder.get("expected_finish_at")
+    if eta_source == "expected_finish":
+        if exp_fin_at:
+            parts.append(f"expected_finish={exp_fin_at}")
+        if isinstance(eta_s, (int, float)) and eta_s > 0:
+            parts.append(f"eta={eta_s:g}s")
+        else:
+            ov = overrun_s if isinstance(overrun_s, (int, float)) else 0.0
+            parts.append(f"overrun={ov:g}s")
+    elif isinstance(eta_s, (int, float)):
+        parts.append(f"eta={eta_s:g}s")
+
+    expires_at = holder.get("expires_at")
+    if expires_at:
+        parts.append(f"expires={expires_at}")
+
+    compact_detail = ", ".join(parts)
+
+    next_action: str | None = None
+    if eta_source == "expected_finish":
+        if isinstance(eta_s, (int, float)) and eta_s > 0:
+            fin_label = exp_fin_at or "expected finish"
+            next_action = f"park until {fin_label} (~{eta_s:g}s remaining) before retrying instead of polling"
+        else:
+            ov = overrun_s if isinstance(overrun_s, (int, float)) else 0.0
+            next_action = f"holder is {ov:g}s past expected finish; check `phonelab lock status` before retrying"
+    elif expires_at:
+        exp_in = holder.get("expires_in_s")
+        rem_note = f" (~{exp_in:g}s remaining)" if isinstance(exp_in, (int, float)) else ""
+        next_action = f"park until lease release or expiry at {expires_at}{rem_note}"
+
+    return (compact_detail, next_action)
+
+
+def _lock_wait_error(
+    base_msg: str,
+    *,
+    reason: str,
+    holder: Mapping[str, Any] | None,
+    waited_ms: int | None = None,
+    fallback_msg: str | None = None,
+    fallback_next_action: str | None = None,
+) -> LockError:
+    detail, next_action = _format_holder_wait_detail(holder)
+    msg = f"{base_msg} ({detail})" if detail else (fallback_msg or base_msg)
+    return LockError(
+        msg,
+        reason=reason,
+        retryable=True,
+        next_action=next_action or fallback_next_action,
+        holder=holder,
+        waited_ms=waited_ms,
+    )
 
 
 def _persist_stale_quarantine(
@@ -1289,6 +1555,7 @@ def lock_status(
             "wait_restore": False,
             "handoff_code": None,
             "lock": None,
+            "holder": None,
             "quarantine": None,
             "last_reconciliation": None,
         }
@@ -1388,6 +1655,7 @@ def lock_status(
             "wait_restore": wait_restore,
             "handoff_code": handoff_code,
             "lock": sanitized_lock,
+            "holder": _build_holder_wait_metadata(lock_data, now=now) if live else None,
             "quarantine": sanitized_quarantine,
             "last_reconciliation": _sanitize_lock_record(last_reconcile),
         }
@@ -1409,6 +1677,10 @@ def acquire_lock(
     pool_host: str | None = None,
     process_start_token: str | None = None,
     workload: str | None = None,
+    stage: str | None = None,
+    eta_s: float | None = None,
+    expected_finish_at: str | None = None,
+    expected_finish_epoch: float | None = None,
     phase: str = "idle",
     mode: str = "persistent",
     session: bool = False,
@@ -1447,6 +1719,13 @@ def acquire_lock(
     eff_ttl = float(ttl_seconds) if ttl_seconds is not None else float(ttl_s)
     if eff_ttl <= 0:
         raise LockError("lock ttl_s must be positive", reason="invalid_ttl")
+    _resolve_expected_finish_epoch(
+        now=time.time(),
+        eta_s=eta_s,
+        expected_finish_epoch=expected_finish_epoch,
+        expected_finish_at=expected_finish_at,
+    )
+    norm_stage = _normalize_stage(stage)
 
     eff_mode = "session" if session else mode
     key = _sanitize_key(device)
@@ -1536,10 +1815,12 @@ def acquire_lock(
             if not force:
                 check_authority_host(pool_host=pool_host, existing_lock=existing, lock_root=resolved)
             if existing.get("owner") != owner and not force:
-                raise LockError(
-                    f"device {key} is locked by {existing.get('owner')!r} until {existing.get('expires_at')}",
+                holder = _build_holder_wait_metadata(existing, now=now)
+                raise _lock_wait_error(
+                    f"device {key} is locked",
                     reason="locked",
-                    retryable=True,
+                    holder=holder,
+                    fallback_msg=f"device {key} is locked by {existing.get('owner')!r} until {existing.get('expires_at')}",
                 )
             if existing.get("owner") == owner:
                 _verify_lease_credentials(
@@ -1561,6 +1842,15 @@ def acquire_lock(
                     raw_token = secrets.token_hex(32)
                     stored_digest = _token_digest(raw_token)
                     _write_private_text_atomic(token_path, raw_token + "\n")
+                fin_ep = _resolve_expected_finish_epoch(
+                    now=now,
+                    eta_s=eta_s,
+                    expected_finish_epoch=expected_finish_epoch,
+                    expected_finish_at=expected_finish_at,
+                )
+                if fin_ep is None:
+                    fin_ep = _first_parsed_epoch(existing, "expected_finish_epoch", "expected_finish_at")
+                eff_stage = norm_stage if norm_stage is not None else _normalize_stage(existing.get("stage"))
                 payload = _build_lock_payload(
                     key,
                     owner,
@@ -1584,6 +1874,8 @@ def acquire_lock(
                         else existing.get("process_start_token")
                     ),
                     workload=workload if workload is not None else existing.get("workload"),
+                    stage=eff_stage,
+                    expected_finish_epoch=fin_ep,
                     phase=phase if phase != "idle" else str(existing.get("phase") or "idle"),
                     mode=str(existing.get("mode") or eff_mode),
                     require_credentials=bool(existing.get("require_credentials") or require_credentials),
@@ -1616,6 +1908,12 @@ def acquire_lock(
         new_token = secrets.token_hex(32)
         new_digest = _token_digest(new_token)
         _write_private_text_atomic(token_path, new_token + "\n")
+        fin_ep = _resolve_expected_finish_epoch(
+            now=now,
+            eta_s=eta_s,
+            expected_finish_epoch=expected_finish_epoch,
+            expected_finish_at=expected_finish_at,
+        )
         payload = _build_lock_payload(
             key,
             owner,
@@ -1628,6 +1926,8 @@ def acquire_lock(
             authority_host=eff_authority,
             process_start_token=process_start_token,
             workload=workload,
+            stage=norm_stage,
+            expected_finish_epoch=fin_ep,
             phase=phase,
             mode=eff_mode,
             require_credentials=require_credentials,
@@ -1688,8 +1988,18 @@ def acquire_lock_with_wait(
                     raise
                 remaining = t0 + wait_s - time.monotonic()
                 if remaining <= 0:
-                    raise LockError(
-                        f"timed out after {wait_s:g}s: {exc}", reason="timeout", retryable=True
+                    waited_ms = max(0, int((time.monotonic() - t0) * 1000))
+                    key = _sanitize_key(device)
+                    resolved_dir = resolve_lock_dir(acquire_kwargs.get("lock_dir"))
+                    meta_path, mutex_path, _exec_path, _quarantine_path = _paths_for(resolved_dir, key)
+                    holder = _read_live_holder_metadata(meta_path, mutex_path) or exc.holder
+                    raise _lock_wait_error(
+                        f"timed out after {wait_s:g}s waiting for device {key}",
+                        reason="timeout",
+                        holder=holder,
+                        waited_ms=waited_ms,
+                        fallback_msg=f"timed out after {wait_s:g}s: {exc}",
+                        fallback_next_action=exc.next_action,
                     ) from None
             time.sleep(min(remaining, delay * random.uniform(0.8, 1.2)))
             delay = min(ACQUIRE_POLL_MAX_S, delay * 1.5)
@@ -1705,6 +2015,11 @@ def renew_lock(
     ttl_seconds: float | None = None,
     lock_dir: str | Path | None = None,
     workload: str | None = None,
+    stage: str | None = None,
+    eta_s: float | None = None,
+    expected_finish_at: str | None = None,
+    expected_finish_epoch: float | None = None,
+    clear_eta: bool = False,
     phase: str | None = None,
     managed_pgid: int | None = None,
     token: str | None = None,
@@ -1720,6 +2035,13 @@ def renew_lock(
         raise LockError("lock ttl_s must be positive", reason="invalid_ttl")
     if phase is not None and phase not in VALID_LEASE_PHASES:
         raise LockError(f"invalid lease phase {phase!r}; expected idle, ui, or compute", reason="invalid_phase")
+    _resolve_expected_finish_epoch(
+        now=time.time(),
+        eta_s=eta_s,
+        expected_finish_epoch=expected_finish_epoch,
+        expected_finish_at=expected_finish_at,
+    )
+    norm_stage = _normalize_stage(stage)
 
     key = _sanitize_key(device)
     resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
@@ -1762,6 +2084,15 @@ def renew_lock(
         prev_seq = existing.get("heartbeat_seq")
         next_seq = (int(prev_seq) + 1) if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 1
         existing_pid = existing.get("pid")
+        fin_ep = _resolve_expected_finish_epoch(
+            now=now,
+            eta_s=eta_s,
+            expected_finish_epoch=expected_finish_epoch,
+            expected_finish_at=expected_finish_at,
+        )
+        if fin_ep is None and not clear_eta:
+            fin_ep = _first_parsed_epoch(existing, "expected_finish_epoch", "expected_finish_at")
+        eff_stage = norm_stage if norm_stage is not None else _normalize_stage(existing.get("stage"))
         payload = _build_lock_payload(
             key,
             eff_owner,
@@ -1783,6 +2114,8 @@ def renew_lock(
                 else None
             ),
             workload=workload if workload is not None else existing.get("workload"),
+            stage=eff_stage,
+            expected_finish_epoch=fin_ep,
             phase=phase if phase is not None else str(existing.get("phase") or "idle"),
             mode=str(existing.get("mode") or "persistent"),
             require_credentials=bool(existing.get("require_credentials")),
@@ -2348,6 +2681,10 @@ def run_under_lock(
     heartbeat_interval_s: float | None = None,
     grace_s: float = DEFAULT_KILL_GRACE_S,
     workload: str | None = None,
+    stage: str | None = None,
+    eta_s: float | None = None,
+    expected_finish_at: str | None = None,
+    expected_finish_epoch: float | None = None,
     phase: str = "compute",
     pool_host: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -2390,6 +2727,13 @@ def run_under_lock(
         raise LockError("wait_timeout_s must be non-negative", reason="invalid_timeout")
     if phase not in VALID_LEASE_PHASES:
         raise LockError(f"invalid lease phase {phase!r}", reason="invalid_phase")
+    _resolve_expected_finish_epoch(
+        now=time.time(),
+        eta_s=eta_s,
+        expected_finish_epoch=expected_finish_epoch,
+        expected_finish_at=expected_finish_at,
+    )
+    norm_stage = _normalize_stage(stage)
 
     key = _sanitize_key(device)
     resolved = _ensure_lock_dir(resolve_lock_dir(lock_dir))
@@ -2567,12 +2911,29 @@ def run_under_lock(
             poll_delay = 0.02
             while True:
                 remaining = max(0.0, wait_deadline - time.monotonic())
-                _acquire_flock_with_deadline(
-                    exec_fd,
-                    fcntl.LOCK_EX,
-                    wait_timeout_s=remaining,
-                    cancel_event=stop_cancel,
-                )
+                try:
+                    _acquire_flock_with_deadline(
+                        exec_fd,
+                        fcntl.LOCK_EX,
+                        wait_timeout_s=remaining,
+                        cancel_event=stop_cancel,
+                    )
+                except LockError as exc:
+                    if exc.reason in ("timeout", "locked"):
+                        waited_ms = max(0, int((time.monotonic() - t_wait_start) * 1000))
+                        holder = _read_live_holder_metadata(meta_path, mutex_path)
+                        base_msg = (
+                            f"timed out waiting for exclusive device {key} lock"
+                            if exc.reason == "timeout"
+                            else f"device {key} has an exclusive execution lock"
+                        )
+                        raise _lock_wait_error(
+                            base_msg,
+                            reason=exc.reason,
+                            holder=holder,
+                            waited_ms=waited_ms,
+                        ) from None
+                    raise
                 # Verify metadata under mutex; if a persistent lock (no flock) is held, wait & retry.
                 retry_wait = False
                 with _mutex(mutex_path):
@@ -2616,6 +2977,12 @@ def run_under_lock(
                         )
                         opened_journal_id = str(jrec["journal_id"])
                         opened_journal_mode = "run"
+                        fin_ep = _resolve_expected_finish_epoch(
+                            now=now,
+                            eta_s=eta_s,
+                            expected_finish_epoch=expected_finish_epoch,
+                            expected_finish_at=expected_finish_at,
+                        )
                         payload = _build_lock_payload(
                             key,
                             eff_owner,
@@ -2628,6 +2995,8 @@ def run_under_lock(
                             host=_local_host_id(),
                             authority_host=_local_host_id(),
                             workload=workload,
+                            stage=norm_stage,
+                            expected_finish_epoch=fin_ep,
                             phase=phase,
                             mode="run",
                             require_credentials=True,
@@ -2658,10 +3027,13 @@ def run_under_lock(
                     pass
                 remaining = wait_deadline - time.monotonic()
                 if remaining <= 0:
-                    raise LockError(
+                    waited_ms = max(0, int((time.monotonic() - t_wait_start) * 1000))
+                    holder = _read_live_holder_metadata(meta_path, mutex_path)
+                    raise _lock_wait_error(
                         f"timed out waiting for device {key} lock to clear",
                         reason="timeout",
-                        retryable=True,
+                        holder=holder,
+                        waited_ms=waited_ms,
                     )
                 sleep_s = min(remaining, poll_delay * random.uniform(0.8, 1.2))
                 stop_cancel.wait(timeout=sleep_s)
@@ -2996,6 +3368,24 @@ def device_guard(
         t_guard_wait = time.monotonic()
         try:
             _acquire_flock_with_deadline(exec_fd, fcntl.LOCK_EX, wait_timeout_s=eff_wait)
+        except LockError as exc:
+            os.close(exec_fd)
+            exec_fd = None
+            if exc.reason in ("timeout", "locked"):
+                waited_ms = max(0, int((time.monotonic() - t_guard_wait) * 1000))
+                holder = _read_live_holder_metadata(meta_path, mutex_path)
+                base_msg = (
+                    f"timed out waiting for exclusive device {key} lock"
+                    if exc.reason == "timeout"
+                    else f"device {key} has an exclusive execution lock"
+                )
+                raise _lock_wait_error(
+                    base_msg,
+                    reason=exc.reason,
+                    holder=holder,
+                    waited_ms=waited_ms,
+                ) from None
+            raise
         except BaseException:
             os.close(exec_fd)
             raise
@@ -3045,10 +3435,12 @@ def device_guard(
                         existing_snapshot = existing
                         lock_info = _sanitize_lock_record(existing) or existing
                     else:
-                        raise LockError(
-                            f"device {key} is locked by {existing.get('owner')!r} until {existing.get('expires_at')}",
+                        holder = _build_holder_wait_metadata(existing, now=now)
+                        raise _lock_wait_error(
+                            f"device {key} is locked",
                             reason="locked",
-                            retryable=True,
+                            holder=holder,
+                            fallback_msg=f"device {key} is locked by {existing.get('owner')!r} until {existing.get('expires_at')}",
                         )
                 else:
                     # D9: Block new work when unresolved journals exist for this device.

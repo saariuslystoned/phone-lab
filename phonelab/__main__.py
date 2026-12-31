@@ -553,6 +553,10 @@ def _emit_lock_error(args: argparse.Namespace, exc: LockError, adb: Adb | None =
         extra["suggestion"] = exc.suggestion
     if exc.next_action is not None:
         extra["next_action"] = exc.next_action
+    if exc.holder is not None:
+        extra["holder"] = exc.holder
+    if exc.waited_ms is not None:
+        extra["waited_ms"] = exc.waited_ms
     code = getattr(exc, "exit_code", 4)
     return _emit_error(args, str(exc), code=code, adb=adb, **extra)
 
@@ -613,6 +617,19 @@ def _handle_lock(args: argparse.Namespace) -> int:
                     if res["quarantined"] and res.get("quarantine_reason")
                     else (f" owner={res['lock'].get('owner')}" if res["locked"] and res["lock"] else "")
                 )
+                holder = res.get("holder") if isinstance(res.get("holder"), dict) else None
+                if res["locked"] and holder:
+                    if holder.get("stage"):
+                        detail += f" stage={holder['stage']}"
+                    if holder.get("eta_source") == "expected_finish":
+                        eta_s = holder.get("eta_s")
+                        overrun_s = holder.get("eta_overrun_s")
+                        if isinstance(eta_s, (int, float)) and eta_s > 0:
+                            detail += f" eta={eta_s:g}s"
+                        elif isinstance(overrun_s, (int, float)):
+                            detail += f" overrun={overrun_s:g}s"
+                    elif isinstance(holder.get("eta_s"), (int, float)):
+                        detail += f" eta={holder['eta_s']:g}s"
                 journal_note = ""
                 if res.get("wait_restore"):
                     journal_note = f" [WAIT_RESTORE journals={len(res.get('unresolved_journals') or [])}]"
@@ -647,6 +664,8 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 pool_host=pool_host or None,
                 process_start_token=start_token,
                 workload=getattr(args, "workload", None),
+                stage=getattr(args, "stage", None),
+                eta_s=getattr(args, "eta_s", None),
                 session=is_session,
                 adb=adb,
                 pool_config=pool_config,
@@ -666,6 +685,8 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 lock_dir=lock_dir,
                 pool_host=pool_host or None,
                 workload=getattr(args, "workload", None),
+                stage=getattr(args, "stage", None),
+                eta_s=getattr(args, "eta_s", None),
             )
             safe_info = _strip_lock_secret_fields(lock_info)
             if args.json:
@@ -719,6 +740,8 @@ def _handle_lock(args: argparse.Namespace) -> int:
                 heartbeat_interval_s=args.heartbeat_interval,
                 grace_s=args.grace_s,
                 workload=getattr(args, "workload", None),
+                stage=getattr(args, "stage", None),
+                eta_s=getattr(args, "eta_s", None),
                 pool_host=pool_host or None,
                 stdout=sys.stderr if args.json else None,
                 require_lab_role=True,
@@ -770,9 +793,15 @@ def main(argv: list[str] | None = None) -> int:
             return rc
 
         if cmd_path == ("describe",):
+            from .provenance import collect_runtime_provenance
+
             operation = "describe"
             evidence_class = "meta"
-            _emit_json(build_describe_payload(parser))
+            payload = {
+                **build_describe_payload(parser),
+                "runtime_provenance": collect_runtime_provenance(redact_paths=False),
+            }
+            _emit_json(payload)
             rc = 0
             return rc
 

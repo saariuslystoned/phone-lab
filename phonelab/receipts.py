@@ -20,11 +20,11 @@ import statistics
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .adb import redact_text
 from .evidence import VALID_CLAIMS, VALID_EVIDENCE_TIERS, VALID_VERDICTS
 from .faults import diff_fault_snapshots
 from .handoff import validate_failure_outcome
 from .journal import StateResult
+from .provenance import _scrub_paths, collect_runtime_provenance, validate_runtime_provenance
 from .vitals import redact_obj, summarize_vitals
 
 RECEIPT_SCHEMA = "phonelab.session-receipt.v1"
@@ -49,20 +49,7 @@ VALID_REDACTION_STATUSES = frozenset({"redacted", "partial", "unredacted"})
 VALID_ARTIFACT_VISIBILITIES = frozenset({"private", "redacted_public"})
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$")
-_HOST_PATH_RE = re.compile(r"/(?:Users|home)/(?!<)[A-Za-z0-9._-]+(?:/[^\s'\",;)]*)?")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-
-
-def _scrub_paths(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return _HOST_PATH_RE.sub("<host-path>", redact_text(obj))
-    if isinstance(obj, dict):
-        return {_scrub_paths(str(k)) if isinstance(k, str) else k: _scrub_paths(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub_paths(v) for v in obj]
-    if isinstance(obj, tuple):
-        return [_scrub_paths(v) for v in obj]
-    return obj
 
 
 def _generate_opaque_run_id() -> str:
@@ -216,6 +203,7 @@ def build_session_receipt(
     raw_artifacts_private: bool = True,
     state_checks: Sequence[Mapping[str, Any]] | None = None,
     failure_outcome: Mapping[str, Any] | None = None,
+    runtime_provenance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a versioned `phonelab.session-receipt.v1` dictionary.
 
@@ -263,6 +251,11 @@ def build_session_receipt(
         if failure_outcome is not None
         else None
     )
+    norm_provenance = (
+        validate_runtime_provenance(runtime_provenance, scrub_paths=True)
+        if runtime_provenance is not None
+        else validate_runtime_provenance(collect_runtime_provenance(redact_paths=True), scrub_paths=True)
+    )
 
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
@@ -296,6 +289,7 @@ def build_session_receipt(
         receipt["state_checks"] = norm_state
     if norm_failure is not None:
         receipt["failure_outcome"] = norm_failure
+    receipt["runtime_provenance"] = norm_provenance
     return redact_obj(receipt)
 
 
@@ -376,6 +370,10 @@ def validate_session_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     if "failure_outcome" in receipt and receipt["failure_outcome"] is not None:
         norm_failure = _scrub_paths(validate_failure_outcome(receipt["failure_outcome"]))
 
+    norm_provenance: dict[str, Any] | None = None
+    if "runtime_provenance" in receipt and receipt["runtime_provenance"] is not None:
+        norm_provenance = validate_runtime_provenance(receipt["runtime_provenance"], scrub_paths=True)
+
     validated: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
         "schema_version": schema_version.strip(),
@@ -403,6 +401,8 @@ def validate_session_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
         validated["state_checks"] = norm_state
     if norm_failure is not None:
         validated["failure_outcome"] = norm_failure
+    if norm_provenance is not None:
+        validated["runtime_provenance"] = norm_provenance
     return redact_obj(validated)
 
 
@@ -458,6 +458,13 @@ def format_session_summary(receipt: Mapping[str, Any]) -> str:
     lines.append(
         f"redaction: {redaction.get('status')} (raw_artifacts_private={bool(redaction.get('raw_artifacts_private', True))})"
     )
+    rp = receipt.get("runtime_provenance")
+    if isinstance(rp, Mapping):
+        lines.append(
+            f"provenance: sha={(rp.get('git_sha') or 'unknown')[:12]} "
+            f"({rp.get('checkout_status', 'unknown')}) "
+            f"exec_sha={(rp.get('executable_path_sha256') or 'unknown')[:12]}"
+        )
     return "\n".join(lines)
 
 
@@ -584,6 +591,13 @@ def _check_slot_gates(
     if gate_spec.get("require_clean_faults", True):
         faults = slot.get("faults")
         if faults is not None and not bool(faults.get("clean")):
+            is_gap = faults.get("status") == "GAP_DETECTED" or faults.get("invalid_evidence") is True
+            if (
+                is_gap
+                and faults.get("status") != "FAULTS_DETECTED"
+                and int(faults.get("total_new_faults") or 0) == 0
+            ):
+                return False, "gate_failed:invalid_evidence_gap"
             return False, "gate_failed:fault_detected"
 
     required_bool_gates = gate_spec.get("required_checks") or ()
